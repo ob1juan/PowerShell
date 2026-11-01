@@ -1,6 +1,8 @@
 <#
 .SYNOPSIS
     Backs up SD card contents to a structured destination directory.
+    Destination dates use each source file's CreationTime, never LastWriteTime.
+    Embedded date-taken metadata is not read.
 
 .PARAMETER inputDirs
     One or more source directories to back up (e.g. the SD card root).
@@ -19,17 +21,17 @@
     Temp Card Backup, that folder is appended.
 
 .PARAMETER dateFilter
-    Limit which files are imported by their last-write date. Accepts the following
+    Limit which files are imported by their creation date. Accepts the following
     shortcuts (case-insensitive) or an explicit date string (e.g. "2024-01-15"):
 
-        Today          – files written today
-        Past Week      – files written in the last 7 days
-        Past Month     – files written within the last calendar month
-        Past 3 Months  – files written in the last 3 calendar months
-        Past Year      – files written in the last 12 calendar months
+        Today          – files created today
+        Past Week      – files created in the last 7 days
+        Past Month     – files created within the last calendar month
+        Past 3 Months  – files created in the last 3 calendar months
+        Past Year      – files created in the last 12 calendar months
 
     When omitted, all files are processed (existing behaviour).
-    Filtering is based on each file's LastWriteTime.
+    Filtering is based on each file's CreationTime, matching destination dates.
 #>
 [CmdletBinding(PositionalBinding=$false)]
 param (
@@ -248,7 +250,7 @@ function getDateFilterStart {
 # Resolve the date filter once; $null means no filtering (all files are processed).
 $filterStartDate = getDateFilterStart -filter $dateFilter
 if ($null -ne $filterStartDate) {
-    Write-Host "Date filter active: only files with LastWriteTime on or after $($filterStartDate.ToString('yyyy-MM-dd')) will be imported."
+    Write-Host "Date filter active: only files with CreationTime on or after $($filterStartDate.ToString('yyyy-MM-dd')) will be imported."
 }
 
 function ensureDirectory($folderPath) {
@@ -344,9 +346,7 @@ function copyVerifiedFile($file, $filePath, $sourceHash, $targetName) {
 }
 
 function copyFileOfType($inputDir, $file, $type, $parent) {
-    # find when it was created
     $dateCreated = $file.CreationTime
-    $dateModified = $file.LastWriteTime
     $year = $dateCreated.Year
     $day = (Get-Date -Date $dateCreated).ToString("dd")
     $month = (Get-Date -Date $dateCreated).ToString("MM")
@@ -361,13 +361,6 @@ function copyFileOfType($inputDir, $file, $type, $parent) {
     $folderName = $outputDir + $global:separator + $year + $global:separator + $year + "-" + $month + "-" + $day + $global:separator + $parent + $global:separator `
          + $type + $global:separator
 	
-    $modifiedYear = $dateModified.Year
-    $modifiedDay = (Get-Date -Date $dateModified).ToString("dd")
-    $modifiedMonth = (Get-Date -Date $dateModified).ToString("MM")
-
-    $modifiedFolderName = $outputDir + $global:separator + $modifiedYear + $global:separator + $modifiedYear + "-" + $modifiedMonth + "-" + $modifiedDay + $global:separator + $parent + $global:separator `
-         + $type + $global:separator
-
     if ($type -eq "profile"){
         $cameraProfile = $global:cameraProfiles | Where-Object {$_.ext -eq [IO.Path]::GetExtension($fileName)}
         $cameraBrand = $cameraProfile.brand
@@ -377,59 +370,6 @@ function copyFileOfType($inputDir, $file, $type, $parent) {
 
         $folderName = $outputDir + $global:separator + "Profiles" + $global:separator + $cameraBrand +  $global:separator + $year + $global:separator + $year + "-" + $month + "-" + $day + $global:separator + $profilePath
     }
-
-    #check if in wrong folder
-    if ($modifiedYear -ne $year -or $modifiedMonth -ne $month -or $modifiedDay -ne $day) {
-        Write-Host -ForegroundColor Yellow "File $fileName was modified on $modifiedYear-$modifiedMonth-$modifiedDay."
-        Write-Host -ForegroundColor Yellow "Moving to modified folder: $modifiedFolderName"
-
-        $wrongFolderName = $folderName
-        $folderName = $modifiedFolderName
-        # Check if the modified folder exists, if it doesn't create it
-        if (-not (Test-Path $folderName)) { 
-            try {
-                new-item $folderName -itemtype directory -ErrorAction Stop
-            }
-            catch {
-                Write-Host -ForegroundColor red "Could not create $folderName. $_.Exception.Message" 
-            }
-        }else{
-            if ((Test-Path -Path $wrongFolderName) -and (Get-ChildItem -Path $wrongFolderName -Filter $fileName -File -ErrorAction SilentlyContinue)){
-                $file = Get-ChildItem -Path $wrongFolderName -Filter $fileName -File -ErrorAction SilentlyContinue
-                Write-Host -ForegroundColor DarkGreen "$fileName already exists in modified folder. Moving it to $folderName"
-                # Move the file to the modified folder
-                try {
-                    Move-Item -Path $file.FullName -Destination $folderName -Force -ErrorAction Stop
-                    write-host -ForegroundColor Green "Moved $fileName to $folderName"
-                }
-                catch {
-                    Write-Host -ForegroundColor red "Could not move $fileName to $folderName. $_.Exception.Message"
-                }
-                return
-            }else {
-            # Check if the folder exists, if it doesn't create it
-                if (-not (Test-Path $folderName)) { 
-                    try {
-                        new-item $folderName -itemtype directory -ErrorAction Stop
-                    }
-                    catch {
-                        Write-Host -ForegroundColor red "Could not create $folderName. $_.Exception.Message" 
-                    }
-                }
-            }
-        }
-    }else{
-    # Check if the folder exists, if it doesn't create it
-        if (-not (Test-Path $folderName)) { 
-            try {
-                new-item $folderName -itemtype directory -ErrorAction Stop
-            }
-            catch {
-                Write-Host -ForegroundColor red "Could not create $folderName. $_.Exception.Message" 
-            }
-        }
-    }
-
 
     # build up the full path inc filename
     $filePath = $folderName + $fileName
@@ -485,13 +425,8 @@ function backupSource($inputDir){
     # get all files inside all folders and sub folders
     $files = Get-ChildItem $inputDir -file -Recurse
 
-    # Apply date filter when -dateFilter was specified.
-    # Filtering uses LastWriteTime (the date content was last written, which on
-    # camera cards corresponds to when the photo/video was captured).
     if ($null -ne $filterStartDate) {
-        # $filterStartDate is already normalised to midnight, so comparing
-        # LastWriteTime directly includes all files on or after that date.
-        $files = $files.Where({ $_.LastWriteTime -ge $filterStartDate })
+        $files = $files.Where({ $_.CreationTime -ge $filterStartDate })
         Write-Host "Date filter applied: $($files.Count) file(s) on or after $($filterStartDate.ToString('yyyy-MM-dd')) found in $inputDir."
     }
 
