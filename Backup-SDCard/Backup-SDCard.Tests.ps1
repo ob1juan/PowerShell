@@ -46,6 +46,7 @@ $global:photosInProgressDir = Join-Path $testRoot "mirror"
 $global:resumeLogPath = Join-Path $testRoot "resume.csv"
 $global:backupLog = @()
 $global:cameraProfiles = @(@{ brand = "Sony"; ext = ".dat" })
+$global:jpgExts = @(".jpg", ".jpeg")
 $copyToPhotosInProgress = $true
 $rawFolders = @()
 

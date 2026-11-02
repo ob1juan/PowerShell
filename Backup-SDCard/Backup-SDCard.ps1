@@ -32,10 +32,28 @@
 
     When omitted, all files are processed (existing behaviour).
     Filtering is based on each file's CreationTime, matching destination dates.
+
+.PARAMETER backupForOrion
+    When specified, JPG files are copied into a dated "Orion" subfolder
+    (e.g. <base>\2026\2026-10-03\Orion) instead of the normal dated jpg/parent
+    destination (no duplicate copy is made).
+
+.PARAMETER orionBackupPath
+    Base directory under which the dated Orion subfolder is created
+    (e.g. <orionBackupPath>\2026\2026-10-03\Orion). Defaults to -outputDir
+    when not specified.
+
+.PARAMETER backupForLeicaM
+    Imports photos from a Leica M EV1 or M11 connected over USB. These cameras
+    use PTP and do not mount as a volume, so files are pulled with the
+    'gphoto2' command-line tool (install via Homebrew on macOS or your distro's
+    package manager on Linux; Windows uses the built-in Windows Portable Devices
+    interface, no install needed) into a temporary staging folder, then processed through the normal dated backup pipeline like any
+    other -inputDirs entry. -inputDirs is optional when this switch is used.
 #>
 [CmdletBinding(PositionalBinding=$false)]
 param (
-    [Parameter(Mandatory=$true, ValueFromRemainingArguments=$true)]
+    [Parameter(Mandatory=$false, ValueFromRemainingArguments=$true)]
     [string[]]
     $inputDirs=@(),
     [string]
@@ -49,7 +67,13 @@ param (
     # Optional date filter. Accepts shortcuts (Today, Past Week, Past Month,
     # Past 3 Months, Past Year) or an explicit date string (e.g. "2024-01-15").
     [string]
-    $dateFilter
+    $dateFilter,
+    [switch]
+    $backupForOrion,
+    [string]
+    $orionBackupPath,
+    [switch]
+    $backupForLeicaM
 )
 $date = Get-Date
 $global:OS
@@ -119,6 +143,19 @@ if ($copyToPhotosInProgress){
         $global:photosInProgressDir = $photosInProgressVolumePath
     }else{
         $global:photosInProgressDir = $photosInProgressVolumePath + $global:separator + $photosInProgressBackupFolderName
+    }
+}
+
+$global:orionBackupDir
+if ($backupForOrion){
+    if ($orionBackupPath){
+        $orionBackupPath = $orionBackupPath.Trim([char[]]@("'", '"'))
+        if (-not [System.IO.Path]::IsPathRooted($orionBackupPath)) {
+            throw "-orionBackupPath '$orionBackupPath' is not an absolute path."
+        }
+        $global:orionBackupDir = $orionBackupPath.TrimEnd([char[]]@( '\', '/' ))
+    }else{
+        $global:orionBackupDir = $outputDir.TrimEnd([char[]]@( '\', '/' ))
     }
 }
 
@@ -298,6 +335,11 @@ function copyVerifiedFile($file, $filePath, $sourceHash, $targetName) {
         try {
             $fileCopyStart = Get-Date
             Copy-Item $file.FullName -Destination $filePath -ErrorAction Stop
+            # Copy-Item can return once data is in the OS write cache. fsync the
+            # destination so the timer includes the real flush to disk, keeping
+            # the reported MB/s honest without slowing the copy itself.
+            $flushStream = [System.IO.File]::Open($filePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+            try { $flushStream.Flush($true) } finally { $flushStream.Dispose() }
             $fileCopyEnd = Get-Date
             $destHash = (Get-FileHash $filePath -Algorithm md5).Hash
             if ($sourceHash -eq $destHash){
@@ -310,7 +352,7 @@ function copyVerifiedFile($file, $filePath, $sourceHash, $targetName) {
 
                 $roundedSpeedMBps = [math]::Round($speedMBps, 0)
                 Write-Output "$targetName Transfer Speed: $roundedSpeedMBps MB/s"
-                Write-Host -ForegroundColor Green $filePath "copied and verified. Time:" (New-TimeSpan -Start $fileCopyStart -End $fileCopyEnd) " Speed: " $roundedSpeedMBps "MB/s Size: " ($fileSize / 1MB) "MB"
+                Write-Host -ForegroundColor Green $filePath "copied and verified. Time:" (New-TimeSpan -Start $fileCopyStart -End $fileCopyEnd) " Speed: " $roundedSpeedMBps "MB/s Size: " ([math]::Ceiling($fileSize / 1MB)) "MB"
 
                 return [pscustomobject]@{
                     Success = $true
@@ -421,6 +463,237 @@ function copyFileOfType($inputDir, $file, $type, $parent) {
     $global:backupLog += $logObj
 }
 
+# Index of every file already in an Orion folder under the Orion base dir,
+# keyed by size, so identical files are found regardless of which dated
+# folder or numbered suffix they ended up under.
+$global:orionIndex = $null
+function getOrionIndex {
+    if ($null -ne $global:orionIndex) { return $global:orionIndex }
+    $global:orionIndex = @{}
+    if (Test-Path $global:orionBackupDir) {
+        Get-ChildItem -Path $global:orionBackupDir -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d{4}$' } |
+            Get-ChildItem -Directory -ErrorAction SilentlyContinue |
+            Get-ChildItem -Directory -Filter "Orion" -ErrorAction SilentlyContinue |
+            Get-ChildItem -File -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                $key = [string]$_.Length
+                if (-not $global:orionIndex.ContainsKey($key)) { $global:orionIndex[$key] = @() }
+                $global:orionIndex[$key] += $_.FullName
+            }
+    }
+    return $global:orionIndex
+}
+
+# Copies a JPG into a dated Orion folder (<base>\YYYY\YYYY-MM-DD\Orion),
+# alongside the same dated structure used for other file types, instead of
+# the normal dated jpg/parent destination, to avoid keeping two copies of
+# every JPG on disk. If a different file already occupies that filename (e.g.
+# the same filename came from another card/session), a numbered suffix is
+# used instead of silently overwriting unrelated content.
+function copyFileToOrion($inputDir, $file, $parent) {
+    $fileName = $file.Name
+    $dateCreated = $file.CreationTime
+    $year = $dateCreated.Year
+    $month = (Get-Date -Date $dateCreated).ToString("MM")
+    $day = (Get-Date -Date $dateCreated).ToString("dd")
+
+    $orionFolder = $global:orionBackupDir + $global:separator + $year + $global:separator + $year + "-" + $month + "-" + $day + $global:separator + "Orion"
+
+    if (-not (ensureDirectory -folderPath $orionFolder)) {
+        $logObj = New-Object psobject
+        $logObj | Add-Member -MemberType NoteProperty -Name "StartDate" -Value (Get-Date)
+        $logObj | Add-Member -MemberType NoteProperty -Name "inputDir" -Value $inputDir
+        $logObj | Add-Member -MemberType NoteProperty -Name "File" -Value $fileName
+        $logObj | Add-Member -MemberType NoteProperty -Name "FileSize" -Value (Get-Item $file).Length
+        $logObj | Add-Member -MemberType NoteProperty -Name "Source" -Value $file.FullName
+        $logObj | Add-Member -MemberType NoteProperty -Name "Destination" -Value $orionFolder
+        $logObj | Add-Member -MemberType NoteProperty -Name "Success" -Value $false
+        $logObj | Add-Member -MemberType NoteProperty -Name "Message" -Value "Could not create $orionFolder"
+        $logObj | Add-Member -MemberType NoteProperty -Name "EndDate" -Value (Get-Date)
+        $global:backupLog += $logObj
+        return
+    }
+
+    $sourceHash = (Get-FileHash $file.FullName -Algorithm md5).Hash
+    $fileSize = (Get-Item $file).Length
+    $filePath = $orionFolder + $global:separator + $fileName
+
+    # Skip if an identical file (same size and hash) already exists anywhere in the Orion folders
+    $index = getOrionIndex
+    $existingDuplicate = $null
+    foreach ($candidate in @($index[[string]$fileSize])) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate) -and ((Get-FileHash -LiteralPath $candidate -Algorithm md5 -ErrorAction SilentlyContinue).Hash -eq $sourceHash)) {
+            $existingDuplicate = $candidate
+            break
+        }
+    }
+
+    if ($existingDuplicate) {
+        $filePath = $existingDuplicate
+    }
+    elseif (Test-Path $filePath) {
+        $existingHash = (Get-FileHash $filePath -Algorithm md5 -ErrorAction SilentlyContinue).Hash
+        if ($existingHash -ne $sourceHash) {
+            $baseName = [IO.Path]::GetFileNameWithoutExtension($fileName)
+            $ext = [IO.Path]::GetExtension($fileName)
+            $counter = 1
+            $resolved = $false
+            while (-not $resolved) {
+                $candidatePath = $orionFolder + $global:separator + "$baseName`_$counter$ext"
+                if (-not (Test-Path $candidatePath)) {
+                    $filePath = $candidatePath
+                    $resolved = $true
+                }else{
+                    $candidateHash = (Get-FileHash $candidatePath -Algorithm md5 -ErrorAction SilentlyContinue).Hash
+                    if ($candidateHash -eq $sourceHash) {
+                        $filePath = $candidatePath
+                        $resolved = $true
+                    }else{
+                        $counter++
+                    }
+                }
+            }
+        }
+    }
+
+    $logObj = New-Object psobject
+    $logObj | Add-Member -MemberType NoteProperty -Name "StartDate" -Value (Get-Date)
+    $logObj | Add-Member -MemberType NoteProperty -Name "inputDir" -Value $inputDir
+    $logObj | Add-Member -MemberType NoteProperty -Name "File" -Value $fileName
+    $logObj | Add-Member -MemberType NoteProperty -Name "FileSize" -Value $fileSize
+    $logObj | Add-Member -MemberType NoteProperty -Name "Source" -Value $file.FullName
+    $logObj | Add-Member -MemberType NoteProperty -Name "Destination" -Value $filePath
+    $logObj | Add-Member -MemberType NoteProperty -Name "Success" -Value $null
+    $logObj | Add-Member -MemberType NoteProperty -Name "Message" -Value $null
+    $logObj | Add-Member -MemberType NoteProperty -Name "PhotosInProgressDestination" -Value $null
+    $logObj | Add-Member -MemberType NoteProperty -Name "PhotosInProgressSuccess" -Value $null
+    $logObj | Add-Member -MemberType NoteProperty -Name "PhotosInProgressMessage" -Value $null
+
+    $orionCopyResult = copyVerifiedFile -file $file -filePath $filePath -sourceHash $sourceHash -targetName "Orion destination"
+    if ($orionCopyResult.Success -and -not $existingDuplicate) {
+        $key = [string]$fileSize
+        if (-not $index.ContainsKey($key)) { $index[$key] = @() }
+        $index[$key] += $filePath
+    }
+    $logObj.Success = $orionCopyResult.Success
+    $logObj.Message = $orionCopyResult.Message
+
+    $logObj | Add-Member -MemberType NoteProperty -Name "EndDate" -Value (Get-Date)
+    $global:backupLog += $logObj
+}
+
+# Windows-native Leica M import. In PTP mode the camera shows up in Explorer as
+# a Windows Portable Devices (WPD) device under This PC, which is reachable
+# through the Shell.Application COM object, so no gphoto2/driver swap is needed.
+function importFromLeicaMWindows {
+    $shell = New-Object -ComObject Shell.Application
+    $thisPC = $shell.NameSpace(17)
+    $devices = @($thisPC.Items() | Where-Object { $_.IsFolder -and -not $_.IsFileSystem })
+    $leica = @($devices | Where-Object { $_.Name -match "Leica" })
+    if ($leica.Count -gt 0) { $devices = $leica }
+
+    if ($devices.Count -eq 0) {
+        throw "No PTP camera found under This PC. Ensure the Leica M EV1/M11 is powered on, set to PTP mode (not Mass Storage) and connected via USB."
+    }
+    if ($devices.Count -gt 1) {
+        throw "Multiple portable devices found ($($devices.Name -join ', ')) and none match 'Leica'. Disconnect the others and retry."
+    }
+    $device = $devices[0]
+    Write-Host "Found PTP device '$($device.Name)'. Downloading files via Windows Portable Devices..."
+
+    $stagingDir = Join-Path ([System.IO.Path]::GetTempPath()) ("Backup-SDCard-LeicaM-" + (Get-Date -Format "yyyyMMdd-HHmmss")) | Join-Path -ChildPath "LeicaM"
+    if (-not (ensureDirectory -folderPath $stagingDir)) {
+        throw "Could not create staging directory $stagingDir for the Leica M import."
+    }
+
+    function copyWpdFolder($shellFolderItem, $destPath) {
+        foreach ($item in $shellFolderItem.GetFolder.Items()) {
+            if ($item.IsFolder) {
+                $subDest = Join-Path $destPath $item.Name
+                if (-not (ensureDirectory -folderPath $subDest)) {
+                    throw "Could not create $subDest"
+                }
+                copyWpdFolder $item $subDest
+                continue
+            }
+
+            $target = Join-Path $destPath $item.Name
+            $expectedSize = [int64]$item.ExtendedProperty("System.Size")
+            Write-Host "Downloading $($item.Name)..."
+            # 0x14 = no progress UI + yes to all. CopyHere returns before the
+            # transfer finishes, so wait for the file to reach its full size.
+            $shell.NameSpace($destPath).CopyHere($item, 0x14)
+
+            $deadline = (Get-Date).AddMinutes(5)
+            $lastSize = -1
+            while ((Get-Date) -lt $deadline) {
+                Start-Sleep -Milliseconds 250
+                if (Test-Path -LiteralPath $target) {
+                    $size = (Get-Item -LiteralPath $target).Length
+                    if ($size -ge $expectedSize -and $size -eq $lastSize) { break }
+                    $lastSize = $size
+                }
+            }
+            if (-not (Test-Path -LiteralPath $target) -or (Get-Item -LiteralPath $target).Length -lt $expectedSize) {
+                throw "Timed out or incomplete download of $($item.Name) from the Leica M."
+            }
+        }
+    }
+
+    # The device root holds one or more storage entries (e.g. the SD card/internal memory)
+    foreach ($storage in $device.GetFolder.Items()) {
+        copyWpdFolder $storage $stagingDir
+    }
+
+    return $stagingDir
+}
+
+# Imports photos from a Leica M EV1 or M11. These cameras connect over PTP and
+# do not present themselves as a mounted volume, so they can't be backed up
+# like a normal SD card reader. gphoto2 (libgphoto2) is the closest thing to a
+# universal, scriptable solution across platforms (the same tool/commands
+# work on macOS and Linux; on Windows the native WPD fallback above is used), so
+# gphoto2 is used here to pull new files into a local staging folder that then flows
+# through the normal dated backup pipeline like any other -inputDirs entry.
+function importFromLeicaM {
+    $gphoto2Cmd = Get-Command gphoto2 -ErrorAction SilentlyContinue
+    if (-not $gphoto2Cmd) {
+        if ($IsWindows) {
+            return importFromLeicaMWindows
+        }
+        $installHint = if ($IsMacOS) { "brew install gphoto2" } else { "install gphoto2 via your distro's package manager, e.g. 'sudo apt install gphoto2'" }
+        throw "-backupForLeicaM requires the 'gphoto2' command-line tool to talk to the Leica M EV1/M11 over PTP (they do not present as a mounted volume). Install it with: $installHint"
+    }
+
+    Write-Host "Detecting Leica M EV1/M11 over PTP via gphoto2..."
+    $detectOutput = & gphoto2 --auto-detect 2>&1
+    $detectOutput | ForEach-Object { Write-Host $_ }
+    if (-not ($detectOutput -match "usb:|ptpip:")) {
+        throw "No PTP camera detected by gphoto2. Ensure the Leica M EV1/M11 is powered on, set to PTP mode (not Mass Storage), connected via USB, and not already claimed by Image Capture/Photos/Android File Transfer."
+    }
+
+    $stagingDir = Join-Path ([System.IO.Path]::GetTempPath()) ("Backup-SDCard-LeicaM-" + (Get-Date -Format "yyyyMMdd-HHmmss")) | Join-Path -ChildPath "LeicaM"
+    if (-not (ensureDirectory -folderPath $stagingDir)) {
+        throw "Could not create staging directory $stagingDir for the Leica M import."
+    }
+
+    Write-Host "Downloading new files from the Leica M via gphoto2 into $stagingDir ..."
+    Push-Location $stagingDir
+    try {
+        & gphoto2 --get-all-files --recurse --skip-existing 2>&1 | ForEach-Object { Write-Host $_ }
+        if ($LASTEXITCODE -ne 0) {
+            $macHint = if ($IsMacOS) { " On macOS, the system's ptpcamerad often grabs the camera; close Photos/Image Capture and run 'killall ptpcamerad' (it relaunches), then re-run immediately, or try a different USB cable/port." } else { "" }
+            throw "gphoto2 exited with code $LASTEXITCODE while downloading from the Leica M. A PTP timeout usually means another process holds the USB connection or the camera is asleep; wake it and ensure it is in PTP mode.$macHint"
+        }
+    }
+    finally {
+        Pop-Location
+    }
+
+    return $stagingDir
+}
+
 function backupSource($inputDir){
     # get all files inside all folders and sub folders
     $files = Get-ChildItem $inputDir -file -Recurse
@@ -457,12 +730,12 @@ function backupSource($inputDir){
         $perct = ($fileCount / $files.count) * 100
         Write-Progress -Activity "Progress" -Status "Copying" -PercentComplete $perct
 
-        if ( [IO.Path]::GetExtension($fileName) -eq '.jpg' ) {
-            copyFileOfType -inputDir $inputDir -file $f -type "jpg" -parent $parent
-            #Write-Host "JPG: $f"
-        }
-        elseif ($global:jpgExts -contains $fileExt) {
-            copyFileOfType -inputDir $inputDir -file $f -type "jpg" -parent $parent
+        if ($global:jpgExts -contains $fileExt) {
+            if ($backupForOrion) {
+                copyFileToOrion -inputDir $inputDir -file $f -parent $parent
+            }else{
+                copyFileOfType -inputDir $inputDir -file $f -type "jpg" -parent $parent
+            }
             #Write-Host "JPG: $f"
         }
         elseif ($global:tifExts -contains $fileExt) {
@@ -513,6 +786,15 @@ function backupSource($inputDir){
     $filesNotCopied |Export-Csv -Path "~/Backup-SDCard-Resume.log" -NoTypeInformation
 }
 
+if ($backupForLeicaM) {
+    $leicaStagingDir = importFromLeicaM
+    $inputDirs += $leicaStagingDir
+}
+
+if ($inputDirs.Count -eq 0) {
+    throw "No input source specified. Provide at least one -inputDirs path or use -backupForLeicaM."
+}
+
 foreach ($inputDir in $inputDirs){
     write-host "Backing up $inputDir to $outputDir"
     if ($copyToPhotosInProgress){
@@ -522,6 +804,23 @@ foreach ($inputDir in $inputDirs){
 }
 
 $global:backupLog | Export-Csv -Path $global:backupLogPath -Append -NoTypeInformation
+
+# Remove the Leica M staging folder only when every staged file was backed up.
+if ($leicaStagingDir) {
+    $leicaFailures = $global:backupLog | Where-Object { $_.inputDir -eq $leicaStagingDir -and $_.Success -ne $true }
+    if (@($leicaFailures).Count -eq 0) {
+        try {
+            Remove-Item -Path (Split-Path $leicaStagingDir -Parent) -Recurse -Force -ErrorAction Stop
+            Write-Host "Removed Leica M staging folder $leicaStagingDir"
+        }
+        catch {
+            Write-Host -ForegroundColor Yellow "Could not remove staging folder $leicaStagingDir. $($_.Exception.Message)"
+        }
+    }
+    else {
+        Write-Host -ForegroundColor Yellow "Some Leica M files failed to back up; keeping staging folder $leicaStagingDir"
+    }
+}
 
 Write-host "Script Started: " $date
 
@@ -541,8 +840,11 @@ foreach ($inputDir in $inputDirs){
     Write-Host "$inputDir "
     Write-Host "Started: " $startDate
     Write-host "Ended: " $endDate
-    Write-Host "Total Size: " ($totalSize / 1MB) "MB"
+    Write-Host "Total Size: " ([math]::Ceiling($totalSize / 1MB)) "MB"
     Write-Host "Time taken: " (New-TimeSpan -Start $startDate -End $endDate)
+    $volSeconds = if ($startDate -and $endDate) { ($endDate - $startDate).TotalSeconds } else { 0 }
+    $volSpeedMBps = if ($volSeconds -gt 0) { ($totalSize / 1MB) / $volSeconds } else { 0 }
+    Write-Host "Transfer Speed: $([math]::Round($volSpeedMBps, 0)) MB/s"
     Write-Host -ForegroundColor Gray "Backup of $inputDir complete."
     Write-Host -ForegroundColor Yellow "$fileCount total files in source."
     if ($newFilesCount -gt 0) {
@@ -565,8 +867,14 @@ foreach ($inputDir in $inputDirs){
     Write-Host "------------------------------------------"
 }
 $endDate = Get-Date
-$sizeBytes = $totalSize
+$overallTotalSize = $global:backupLog | Measure-Object -Property FileSize -Sum | Select-Object -ExpandProperty Sum
+$sizeBytes = $overallTotalSize
 $timeTaken = ($endDate - $date).TotalSeconds
-$speedMBps = ($totalSize / 1MB) / $timeTaken
+if ($timeTaken -gt 0){
+    $speedMBps = ($overallTotalSize / 1MB) / $timeTaken
+}else{
+    $speedMBps = 0
+}
+Write-Host "Total Size (all volumes): " ([math]::Ceiling($overallTotalSize / 1MB)) "MB"
 Write-Output "Total Transfer Speed: $([math]::Round($speedMBps, 0)) MB/s"
 Write-Host "Total Time taken: " (New-TimeSpan -Start $date -End $endDate)
