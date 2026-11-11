@@ -44,7 +44,9 @@ $outputDir = Join-Path $testRoot "backup"
 $global:separator = [IO.Path]::DirectorySeparatorChar
 $global:photosInProgressDir = Join-Path $testRoot "mirror"
 $global:resumeLogPath = Join-Path $testRoot "resume.csv"
+$global:backupLogPath = Join-Path $testRoot "backup.csv"
 $global:backupLog = @()
+$global:pendingSources = @()
 $global:cameraProfiles = @(@{ brand = "Sony"; ext = ".dat" })
 $global:jpgExts = @(".jpg", ".jpeg")
 $copyToPhotosInProgress = $true
@@ -77,17 +79,8 @@ try {
     $newPhoto = newFixture "new.jpg" ([datetime]"2026-10-26") ([datetime]"2026-10-24")
     $filterFiles = @($oldPhoto, $newPhoto)
     function Get-ChildItem {
-        param($Path, [switch]$File, [switch]$Recurse)
+        param($LiteralPath, [switch]$File, [switch]$Recurse)
         return $filterFiles
-    }
-    function Export-Csv {
-        [CmdletBinding()]
-        param(
-            [Parameter(ValueFromPipeline)]$InputObject,
-            [string]$Path,
-            [switch]$NoTypeInformation
-        )
-        process {}
     }
     $filterStartDate = getDateFilterStart "2026-10-26"
     $global:backupLog = @()
@@ -98,7 +91,212 @@ try {
     $global:backupLog = @()
     backupSource -inputDir $inputDir | Out-Null
     assertTrue ($global:backupLog.Count -eq 2) "Omitting the filter must still process all files."
+    Remove-Item Function:Get-ChildItem
     Write-Host "Creation-date regression tests passed."
+
+    $inputDir = Join-Path $testRoot "resume-source"
+    $outputDir = Join-Path $testRoot "resume-backup"
+    New-Item -Path $inputDir -ItemType Directory | Out-Null
+    $first = newFixture "first.jpg" (Get-Date) (Get-Date)
+    $second = newFixture "second.jpg" (Get-Date) (Get-Date)
+    $global:backupLog = @()
+    $copyToPhotosInProgress = $false
+    $realWriteBackupLog = ${function:writeBackupLog}
+    function writeBackupLog($entry) {
+        & $realWriteBackupLog -entry $entry
+        throw "Simulated interruption after logging the first file."
+    }
+    $interrupted = $false
+    try { backupSource -inputDir $inputDir | Out-Null }
+    catch {
+        if ($_.Exception.Message -notlike "Simulated interruption*") { throw }
+        $interrupted = $true
+    }
+    assertTrue $interrupted "An incomplete run must stop explicitly."
+    $pending = @(Import-Csv -LiteralPath $global:resumeLogPath)
+    assertTrue ($pending.Count -eq 2) "Checkpoint must include the in-flight and unprocessed files before copying."
+    $persisted = @(Import-Csv -LiteralPath $global:backupLogPath)
+    assertTrue ($persisted[-1].File -eq "first.jpg") "Each completed attempt must be logged before the run finishes."
+    $firstDestination = $global:backupLog[-1].Destination
+    Set-Content -LiteralPath $firstDestination -Value "Interrupted or corrupt copy"
+
+    ${function:writeBackupLog} = $realWriteBackupLog
+    $promptCount = 0
+    function Read-Host {
+        param($Prompt)
+        $script:promptCount++
+        return "Resume"
+    }
+    $global:backupLog = @()
+    backupSource -inputDir $inputDir | Out-Null
+    assertTrue ($promptCount -eq 1) "A single-source unfinished backup must offer resumption."
+    assertTrue ($global:backupLog.Count -eq 2) "Resume must reload both pending paths as files."
+    assertTrue (@($global:backupLog | Where-Object { $_.Success -ne $true }).Count -eq 0) "Resumed files must verify successfully."
+    assertTrue ((Get-FileHash -LiteralPath $firstDestination).Hash -eq (Get-FileHash -LiteralPath $first.FullName).Hash) "Resume must repair a corrupt destination."
+    assertTrue (-not (Test-Path -LiteralPath $global:resumeLogPath)) "Successful resumption must clear its checkpoint."
+
+    $copyToPhotosInProgress = $true
+    $global:photosInProgressDir = Join-Path $testRoot "unavailable-mirror"
+    Set-Content -LiteralPath $global:photosInProgressDir -Value "Not a directory"
+    $global:backupLog = @()
+    backupSource -inputDir $inputDir | Out-Null
+    assertTrue (@($global:backupLog | Where-Object { $_.PhotosInProgressSuccess -eq $false }).Count -eq 2) "Mirror failures must be recorded independently."
+    assertTrue (@(Import-Csv -LiteralPath $global:resumeLogPath).Count -eq 2) "Primary success must not clear pending mirror copies."
+    Remove-Item -LiteralPath $global:photosInProgressDir
+    $global:backupLog = @()
+    backupSource -inputDir $inputDir | Out-Null
+    assertTrue (@($global:backupLog | Where-Object { $_.Message -eq "File already exists" }).Count -eq 2) "Mirror retries must reuse verified primary copies."
+    assertTrue (@(Get-ChildItem -LiteralPath $global:photosInProgressDir -File -Recurse).Count -eq 2) "Resume must complete the missing mirror."
+
+    $global:backupLog[-1] | Export-Csv -LiteralPath $global:resumeLogPath -NoTypeInformation
+    $global:backupLog = @()
+    $promptCount = 0
+    backupSource -inputDir "$inputDir$global:separator" | Out-Null
+    assertTrue ($promptCount -eq 1 -and $global:backupLog.Count -eq 1) "A single pending file must resume even when the source has a trailing separator."
+    assertTrue (-not (Test-Path -LiteralPath $global:resumeLogPath)) "A successful single-file resume must remove its stale checkpoint."
+
+    # Legacy logs contain result rows rather than a pending-file manifest.
+    $missing = Join-Path $inputDir "missing.jpg"
+    @(
+        [pscustomobject]@{ inputDir = $inputDir; Source = $second.FullName; File = $second.Name; Success = $false }
+        [pscustomobject]@{ inputDir = $inputDir; Source = $missing; File = "missing.jpg"; Success = $false }
+    ) | Export-Csv -LiteralPath $global:resumeLogPath -NoTypeInformation
+    $global:backupLog = @()
+    backupSource -inputDir $inputDir | Out-Null
+    assertTrue ($global:backupLog.Count -eq 2) "Legacy resume logs must retry Source, not the CSV File/Name fields."
+    assertTrue ($global:backupLog[-1].Success -eq $false -and $global:backupLog[-1].Message -like "*missing.jpg*") "Missing sources must produce explicit failure logs."
+    $pending = @(Import-Csv -LiteralPath $global:resumeLogPath)
+    assertTrue ($pending.Count -eq 1 -and $pending[0].Source -eq $missing) "Only the unresolved file must remain pending."
+    assertTrue ($global:pendingSources -contains $inputDir) "An incomplete source must not be reported as successful."
+
+    $otherSource = Join-Path $testRoot "other-source"
+    New-Item -Path $otherSource -ItemType Directory | Out-Null
+    Set-Content -LiteralPath (Join-Path $otherSource "other.jpg") -Value "Other source"
+    $promptCount = 0
+    backupSource -inputDir $otherSource | Out-Null
+    assertTrue ($promptCount -eq 0) "A source must not offer to resume another source's files."
+    assertTrue (@(Import-Csv -LiteralPath $global:resumeLogPath).Count -eq 1) "A successful second source must not erase the first source's failure."
+
+    $outputDir = Join-Path $testRoot "different-backup"
+    $promptCount = 0
+    backupSource -inputDir $inputDir | Out-Null
+    assertTrue ($promptCount -eq 0) "Changing destinations must not reuse a different backup's checkpoint."
+    $pending = @(Import-Csv -LiteralPath $global:resumeLogPath)
+    assertTrue ($pending.Count -eq 1 -and $pending[0].OutputDir -ne $outputDir) "Other destinations' pending work must survive."
+
+    $global:backupLogPath = Join-Path $testRoot "missing-log-directory/backup.csv"
+    $loggingFailed = $false
+    try { backupSource -inputDir $otherSource | Out-Null }
+    catch { $loggingFailed = $true }
+    assertTrue $loggingFailed "Failure to persist the backup log must stop the run."
+    assertTrue (@(Import-Csv -LiteralPath $global:resumeLogPath).Count -eq 2) "Logging failures must preserve completed-but-unlogged work and unrelated pending files."
+    $global:backupLogPath = Join-Path $testRoot "backup.csv"
+    $invalidLogFailed = $false
+    Set-Content -LiteralPath $global:resumeLogPath -Value @('"BrokenHeader"', '"invalid"')
+    try { backupSource -inputDir $otherSource | Out-Null }
+    catch { $invalidLogFailed = $true }
+    assertTrue $invalidLogFailed "Invalid resume entries must fail explicitly instead of being silently discarded."
+    assertTrue ((Get-Content -LiteralPath $global:resumeLogPath -Raw) -like '*"invalid"*') "Invalid logs must remain available for recovery."
+
+    # Exercise the entry point with isolated log paths, never the user's home logs.
+    $isolatedScript = $ast.Extent.Text.Replace(
+        '~/Backup-SDCard-Resume.log', (Join-Path $testRoot "entry-resume.csv")
+    ).Replace('~/Backup-SDCard-Log.log', (Join-Path $testRoot "entry-backup.csv"))
+    $entrySource = Join-Path $testRoot "entry-source"
+    $entryDestination = Join-Path $testRoot "entry-backup"
+    New-Item -Path $entrySource -ItemType Directory | Out-Null
+    Set-Content -LiteralPath (Join-Path $entrySource "entry.jpg") -Value "Entry-point fixture"
+    Set-Content -LiteralPath $entryDestination -Value "Destination is unavailable"
+    $entryFailed = $false
+    try {
+        & ([scriptblock]::Create($isolatedScript)) -inputDirs $entrySource -outputDir $entryDestination | Out-Null
+    }
+    catch {
+        if ($_.Exception.Message -notlike "Backup incomplete.*") { throw }
+        $entryFailed = $true
+    }
+    assertTrue $entryFailed "The full script must fail explicitly when files remain pending."
+    assertTrue (@(Import-Csv -LiteralPath $global:resumeLogPath).Count -eq 1) "A failed entry-point run must retain its pending file."
+    assertTrue ((Import-Csv -LiteralPath $global:backupLogPath).Success -eq "False") "The failure must already be in the persistent backup log."
+    Remove-Item -LiteralPath $entryDestination
+    & ([scriptblock]::Create($isolatedScript)) -inputDirs $entrySource -outputDir $entryDestination | Out-Null
+    assertTrue (-not (Test-Path -LiteralPath $global:resumeLogPath)) "Rerunning the full script must complete and clear the pending backup."
+    $entryLog = @(Import-Csv -LiteralPath $global:backupLogPath)
+    assertTrue ($entryLog.Count -eq 2 -and $entryLog[-1].Success -eq "True") "Resumption must append success without losing the original failure."
+
+    $killSource = Join-Path $testRoot "killed-source"
+    $killDestination = Join-Path $testRoot "killed-backup"
+    $killResume = Join-Path $testRoot "killed-resume.csv"
+    $killLog = Join-Path $testRoot "killed-backup.csv"
+    $killMarker = Join-Path $testRoot "copy-started"
+    New-Item -Path $killSource -ItemType Directory | Out-Null
+    Set-Content -LiteralPath (Join-Path $killSource "first.jpg") -Value "First file"
+    Set-Content -LiteralPath (Join-Path $killSource "second.jpg") -Value "Unprocessed file"
+    $childScript = ($functions.Extent.Text -join [Environment]::NewLine) + @'
+
+$global:backupLog = @()
+$global:pendingSources = @()
+$global:separator = [IO.Path]::DirectorySeparatorChar
+$global:jpgExts = @(".jpg")
+$originalCopy = ${function:copyVerifiedFile}
+function copyVerifiedFile($file, $filePath, $sourceHash, $targetName) {
+    [IO.File]::WriteAllText($killMarker, "Copy in progress")
+    Start-Sleep -Seconds 60
+    & $originalCopy @PSBoundParameters
+}
+backupSource -inputDir $killSource
+'@
+    $childVariables = @{
+        killSource = $killSource; outputDir = $killDestination
+        "global:resumeLogPath" = $killResume; "global:backupLogPath" = $killLog
+        killMarker = $killMarker
+    }
+    $prefix = ($childVariables.GetEnumerator() | ForEach-Object {
+        '$' + $_.Key + " = '" + $_.Value.Replace("'", "''") + "'"
+    }) -join [Environment]::NewLine
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo.FileName = (Get-Process -Id $PID).Path
+    $process.StartInfo.UseShellExecute = $false
+    $childPath = Join-Path $testRoot "interrupted-backup.ps1"
+    Set-Content -LiteralPath $childPath -Value ($prefix + [Environment]::NewLine + $childScript)
+    foreach ($argument in @("-NoLogo", "-NoProfile", "-File", $childPath)) {
+        $process.StartInfo.ArgumentList.Add($argument)
+    }
+    $started = $false
+    try {
+        $started = $process.Start()
+        assertTrue $started "The interruption fixture must start."
+        $deadline = (Get-Date).AddSeconds(20)
+        while (-not (Test-Path -LiteralPath $killMarker) -and -not $process.HasExited -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 100
+        }
+        assertTrue ((Test-Path -LiteralPath $killMarker) -and -not $process.HasExited) "The child must reach an in-flight copy before termination."
+        $process.Kill()
+        $process.WaitForExit()
+        assertTrue (@(Import-Csv -LiteralPath $killResume).Count -eq 2) "A forcibly terminated process must leave both in-flight and unprocessed files resumable."
+    }
+    finally {
+        if ($started -and -not $process.HasExited) {
+            $process.Kill()
+            $process.WaitForExit()
+        }
+        $process.Dispose()
+    }
+    $global:resumeLogPath = $killResume
+    $global:backupLogPath = $killLog
+    $outputDir = $killDestination
+    $copyToPhotosInProgress = $false
+    $global:backupLog = @()
+    backupSource -inputDir $killSource | Out-Null
+    assertTrue ($global:backupLog.Count -eq 2 -and @($global:backupLog | Where-Object { $_.Success -ne $true }).Count -eq 0) "A fresh process's checkpoint must resume both files successfully."
+    assertTrue (-not (Test-Path -LiteralPath $killResume)) "Successful recovery after forced termination must clear its checkpoint."
+
+    $emptySource = Join-Path $testRoot "empty-source"
+    New-Item -Path $emptySource -ItemType Directory | Out-Null
+    & ([scriptblock]::Create($isolatedScript)) -inputDirs $emptySource -outputDir $entryDestination | Out-Null
+    assertTrue (-not (Test-Path -LiteralPath $global:resumeLogPath)) "An empty source must complete without creating phantom pending entries."
+    assertTrue ($global:backupLog.Count -eq 0) "An empty source must not produce a phantom failed attempt."
+    Write-Host "Backup resumption regression tests passed."
 }
 finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force

@@ -4,6 +4,14 @@
     Destination dates use each source file's CreationTime, never LastWriteTime.
     Embedded date-taken metadata is not read.
 
+.DESCRIPTION
+    Pending files are checkpointed in ~/Backup-SDCard-Resume.log before copying.
+    Rerun with the same source and destination options and type Resume when
+    prompted to retry unfinished files, including unprocessed files after an
+    interruption. Existing copies are checksum-verified before being skipped.
+    Each completed attempt is appended to ~/Backup-SDCard-Log.log. Files remain
+    pending until all requested copies verify and their result is logged.
+
 .PARAMETER inputDirs
     One or more source directories to back up (e.g. the SD card root).
 
@@ -245,6 +253,7 @@ $global:cameraProfiles =@(
 $global:resumeLogPath = "~/Backup-SDCard-Resume.log"
 $global:backupLog = @()
 $global:backupLogPath = "~/Backup-SDCard-Log.log"
+$global:pendingSources = @()
 $global:totalSize = 0
 
 # Resolves the $dateFilter parameter to a [DateTime] start date.
@@ -317,7 +326,50 @@ function getMirroredFilePath($filePath, $sourceRoot, $destinationRoot) {
     return $trimmedDestinationRoot + $global:separator + $relativeFilePath
 }
 
+function getBackupPath([string]$path) {
+    return [IO.Path]::TrimEndingDirectorySeparator(
+        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
+    )
+}
+
+function saveResumeLog($entries) {
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($global:resumeLogPath)
+    if (@($entries).Count -eq 0) {
+        if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path -ErrorAction Stop
+        }
+        return
+    }
+
+    $temporaryPath = "$path.$([guid]::NewGuid()).tmp"
+    try {
+        $entries | Export-Csv -LiteralPath $temporaryPath -NoTypeInformation -ErrorAction Stop
+        $stream = [IO.File]::Open($temporaryPath, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+        try { $stream.Flush($true) } finally { $stream.Dispose() }
+        [IO.File]::Move($temporaryPath, $path, $true)
+    }
+    finally {
+        if (Test-Path -LiteralPath $temporaryPath) {
+            Remove-Item -LiteralPath $temporaryPath -ErrorAction Stop
+        }
+    }
+}
+
+function writeBackupLog($entry) {
+    # Keep one schema even when a failure occurs before a destination is known.
+    $entry | Select-Object StartDate, inputDir, File, FileSize, Source, Destination,
+        Success, Message, PhotosInProgressDestination, PhotosInProgressSuccess,
+        PhotosInProgressMessage, EndDate |
+        Export-Csv -LiteralPath $global:backupLogPath -Append -NoTypeInformation -ErrorAction Stop
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($global:backupLogPath)
+    $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    try { $stream.Flush($true) } finally { $stream.Dispose() }
+}
+
 function copyVerifiedFile($file, $filePath, $sourceHash, $targetName) {
+    if ([string]::IsNullOrWhiteSpace($sourceHash)) {
+        throw "Cannot verify '$($file.FullName)' without a source checksum."
+    }
     $fileName = $file.Name
     $fileSize = (Get-Item $file).Length
     $folderPath = Split-Path -Path $filePath -Parent
@@ -334,14 +386,14 @@ function copyVerifiedFile($file, $filePath, $sourceHash, $targetName) {
     if ((-not (Test-Path $filePath)) -or ($sourceHash -ne $destHash)) {
         try {
             $fileCopyStart = Get-Date
-            Copy-Item $file.FullName -Destination $filePath -ErrorAction Stop
+            Copy-Item -LiteralPath $file.FullName -Destination $filePath -ErrorAction Stop
             # Copy-Item can return once data is in the OS write cache. fsync the
             # destination so the timer includes the real flush to disk, keeping
             # the reported MB/s honest without slowing the copy itself.
             $flushStream = [System.IO.File]::Open($filePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
             try { $flushStream.Flush($true) } finally { $flushStream.Dispose() }
             $fileCopyEnd = Get-Date
-            $destHash = (Get-FileHash $filePath -Algorithm md5).Hash
+            $destHash = (Get-FileHash -LiteralPath $filePath -Algorithm md5 -ErrorAction Stop).Hash
             if ($sourceHash -eq $destHash){
                 $timeTaken = ($fileCopyEnd - $fileCopyStart).TotalSeconds
                 if ($timeTaken -gt 0){
@@ -351,7 +403,7 @@ function copyVerifiedFile($file, $filePath, $sourceHash, $targetName) {
                 }
 
                 $roundedSpeedMBps = [math]::Round($speedMBps, 0)
-                Write-Output "$targetName Transfer Speed: $roundedSpeedMBps MB/s"
+                Write-Host "$targetName Transfer Speed: $roundedSpeedMBps MB/s"
                 Write-Host -ForegroundColor Green $filePath "copied and verified. Time:" (New-TimeSpan -Start $fileCopyStart -End $fileCopyEnd) " Speed: " $roundedSpeedMBps "MB/s Size: " ([math]::Ceiling($fileSize / 1MB)) "MB"
 
                 return [pscustomobject]@{
@@ -419,7 +471,7 @@ function copyFileOfType($inputDir, $file, $type, $parent) {
     #Write-Host -ForegroundColor Cyan $filePath
 
     # If it's not already copied, copy it
-    $sourceHash = (get-filehash $file.FullName -Algorithm md5).Hash
+    $sourceHash = (Get-FileHash -LiteralPath $file.FullName -Algorithm md5 -ErrorAction Stop).Hash
     $fileSize = (Get-Item $file).Length
 
     $logObj = New-Object psobject
@@ -515,7 +567,7 @@ function copyFileToOrion($inputDir, $file, $parent) {
         return
     }
 
-    $sourceHash = (Get-FileHash $file.FullName -Algorithm md5).Hash
+    $sourceHash = (Get-FileHash -LiteralPath $file.FullName -Algorithm md5 -ErrorAction Stop).Hash
     $fileSize = (Get-Item $file).Length
     $filePath = $orionFolder + $global:separator + $fileName
 
@@ -695,8 +747,39 @@ function importFromLeicaM {
 }
 
 function backupSource($inputDir){
+    $inputDir = getBackupPath $inputDir
+    $outputRoot = getBackupPath $outputDir
+    $mirrorRoot = if ($copyToPhotosInProgress) { getBackupPath $global:photosInProgressDir } else { "" }
+    $orionRoot = if ($backupForOrion) { getBackupPath $global:orionBackupDir } else { "" }
+    $resumeEntries = @()
+    if (Test-Path -LiteralPath $global:resumeLogPath) {
+        $resumeEntries = @(Import-Csv -LiteralPath $global:resumeLogPath -ErrorAction Stop | ForEach-Object {
+            $source = if ($_.Source) { $_.Source } else { $_.FullName }
+            if (-not $source -or -not $_.inputDir) {
+                throw "Invalid resume log '$global:resumeLogPath': each entry needs Source and inputDir."
+            }
+            [pscustomobject]@{
+                inputDir = getBackupPath $_.inputDir
+                Source = $source
+                OutputDir = $_.OutputDir
+                PhotosInProgressRoot = $_.PhotosInProgressRoot
+                OrionBackupRoot = $_.OrionBackupRoot
+            }
+        })
+    }
+    $sourceResume = @($resumeEntries | Where-Object {
+        $_.inputDir -eq $inputDir -and (
+            -not $_.OutputDir -or (
+                $_.OutputDir -eq $outputRoot -and
+                $_.PhotosInProgressRoot -eq $mirrorRoot -and
+                $_.OrionBackupRoot -eq $orionRoot
+            )
+        )
+    })
+    $otherResume = @($resumeEntries | Where-Object { $_ -notin $sourceResume })
+
     # get all files inside all folders and sub folders
-    $files = Get-ChildItem $inputDir -file -Recurse
+    $files = @(Get-ChildItem -LiteralPath $inputDir -File -Recurse -ErrorAction Stop)
 
     if ($null -ne $filterStartDate) {
         $files = $files.Where({ $_.CreationTime -ge $filterStartDate })
@@ -710,63 +793,110 @@ function backupSource($inputDir){
     
     # Create reusable func for changing dir based on type
 
-    if (Test-Path ($global:resumeLogPath)) {
-        $resumeFiles = Import-Csv -Path $global:resumeLogPath -ErrorAction SilentlyContinue
-        if ($resumeFiles.count -gt 0){
-            $origFiles = $files
-            $resumeBackup = Read-Host "Type Resume to continue where last backup failed. Or Enter/Return to continue."
-            if ($resumeBackup -eq "Resume"){
-                $files = $resumeFiles
-            }
+    $filePaths = @($files | ForEach-Object { $_.FullName })
+    $resumePaths = @($sourceResume | ForEach-Object { $_.Source })
+    if ($sourceResume.Count -gt 0) {
+        $resumeBackup = Read-Host "Type Resume to retry unfinished files for $inputDir. Or Enter/Return to scan all files."
+        if ($resumeBackup -eq "Resume") {
+            $filePaths = $resumePaths
         }
     }
 
-    foreach ($f in $files) { 
-        # get the files name
-        $fileCount++
-        $fileName = $f.Name
-        $parent = $f.Directory.BaseName
-        $fileExt = [IO.Path]::GetExtension($fileName) 
-        $perct = ($fileCount / $files.count) * 100
-        Write-Progress -Activity "Progress" -Status "Copying" -PercentComplete $perct
+    # Retain previously pending files even if they disappeared or a new date filter excludes them.
+    $pending = @($resumePaths + $filePaths | Select-Object -Unique | ForEach-Object {
+        [pscustomobject]@{
+            inputDir = $inputDir
+            Source = $_
+            OutputDir = $outputRoot
+            PhotosInProgressRoot = $mirrorRoot
+            OrionBackupRoot = $orionRoot
+        }
+    })
+    saveResumeLog -entries @($otherResume + $pending)
 
-        if ($global:jpgExts -contains $fileExt) {
-            if ($backupForOrion) {
-                copyFileToOrion -inputDir $inputDir -file $f -parent $parent
-            }else{
-                copyFileOfType -inputDir $inputDir -file $f -type "jpg" -parent $parent
+    foreach ($fileSource in $filePaths) {
+        $startDate = Get-Date
+        $logCount = $global:backupLog.Count
+        try {
+            # CSV entries contain paths, not FileInfo objects; reload metadata on every attempt.
+            $f = Get-Item -LiteralPath $fileSource -ErrorAction Stop
+            if ($f -isnot [IO.FileInfo]) {
+                throw "Source '$fileSource' is not a file."
             }
-            #Write-Host "JPG: $f"
+            $fileCount++
+            $fileName = $f.Name
+            $parent = $f.Directory.BaseName
+            $fileExt = [IO.Path]::GetExtension($fileName)
+            $perct = ($fileCount / $filePaths.Count) * 100
+            Write-Progress -Activity "Progress" -Status "Copying" -PercentComplete $perct
+
+            if ($global:jpgExts -contains $fileExt) {
+                if ($backupForOrion) {
+                    copyFileToOrion -inputDir $inputDir -file $f -parent $parent
+                }else{
+                    copyFileOfType -inputDir $inputDir -file $f -type "jpg" -parent $parent
+                }
+            }
+            elseif ($global:tifExts -contains $fileExt) {
+                copyFileOfType -inputDir $inputDir -file $f -type "tif" -parent $parent
+            }
+            elseif ($global:heifExts -contains $fileExt) {
+                copyFileOfType -inputDir $inputDir -file $f -type "heif" -parent $parent
+            }
+            elseif ($global:rawExts -contains $fileExt) {
+                copyFileOfType -inputDir $inputDir -file $f -type "raw" -parent $parent
+                $rawFileCount++
+            }
+            elseif ($global:videoExts -contains $fileExt) {
+                copyFileOfType -inputDir $inputDir -file $f -type "video" -parent $parent
+            }
+            elseif ($global:cameraProfiles.ext -contains $fileExt) {
+                copyFileOfType -inputDir $inputDir -file $f -type "profile" -parent $parent
+            }
+            elseif ($global:audioExts -contains $fileExt) {
+                copyFileOfType -inputDir $inputDir -file $f -type "audio" -parent $parent
+            }
+            else {
+                copyFileOfType -inputDir $inputDir -file $f -type "other" -parent $parent
+            }
         }
-        elseif ($global:tifExts -contains $fileExt) {
-            copyFileOfType -inputDir $inputDir -file $f -type "tif" -parent $parent
-            #Write-Host "TIF: $f"
+        catch {
+            $message = "Could not back up '$fileSource'. $($_.Exception.Message)"
+            Write-Host -ForegroundColor Red $message
+            $global:backupLog += [pscustomobject]@{
+                StartDate = $startDate
+                inputDir = $inputDir
+                File = [IO.Path]::GetFileName($fileSource)
+                FileSize = 0
+                Source = $fileSource
+                Destination = $null
+                Success = $false
+                Message = $message
+                PhotosInProgressDestination = $null
+                PhotosInProgressSuccess = $null
+                PhotosInProgressMessage = $null
+                EndDate = Get-Date
+            }
         }
-        elseIf($global:heifExts -contains $fileExt){
-            copyFileOfType -inputDir $inputDir -file $f -type "heif" -parent $parent
+
+        $results = @($global:backupLog | Select-Object -Skip $logCount)
+        if ($results.Count -eq 0) {
+            throw "No backup result was recorded for '$fileSource'."
         }
-        elseif ($global:rawExts -contains $fileExt) {
-        #elseif ( [IO.Path]::GetExtension($fileName) -eq '.cr3' -or [IO.Path]::GetExtension($fileName) -eq '.raf') {
-            copyFileOfType -inputDir $inputDir -file $f -type "raw" -parent $parent
-            $rawFileCount ++
-            #Write-Host "Raw: $f"
+        foreach ($result in $results) {
+            writeBackupLog -entry $result
         }
-        elseif ($global:videoExts -contains $fileExt) {
-            copyFileOfType -inputDir $inputDir -file $f -type "video" -parent $parent
-            #Write-Host "Video: $f"
+        # A file is no longer pending only after all copies verify and its log is durable.
+        if (@($results | Where-Object { $_.Success -ne $true }).Count -eq 0) {
+            $pending = @($pending | Where-Object { $_.Source -ne $fileSource })
+            saveResumeLog -entries @($otherResume + $pending)
         }
-        elseif ($global:cameraProfiles.ext -contains $fileExt){
-            copyFileOfType -inputDir $inputDir -file $f -type "profile" -parent $parent
-            #Write-Host "Profile: $f"
-        }
-        elseif ($global:audioExts -contains $fileExt){
-            copyFileOfType -inputDir $inputDir -file $f -type "audio" -parent $parent
-            #Write-Host "Profile: $f"
-        }
-        else {
-            copyFileOfType -inputDir $inputDir -file $f -type "other" -parent $parent
-            #Write-Host "Other: $f"
-        }    
+    }
+    Write-Progress -Activity "Progress" -Completed
+    $global:pendingSources = @($global:pendingSources | Where-Object { $_ -ne $inputDir })
+    if ($pending.Count -gt 0) {
+        $global:pendingSources += $inputDir
+        Write-Host -ForegroundColor Yellow "$($pending.Count) file(s) remain pending for $inputDir. Rerun with the same options and choose Resume."
     }
 
     foreach ($rawFolder in $rawFolders){
@@ -782,8 +912,6 @@ function backupSource($inputDir){
         }
     }  #>
 
-    $filesNotCopied = $global:backupLog | Where-Object {$_.Success -eq $false}
-    $filesNotCopied |Export-Csv -Path "~/Backup-SDCard-Resume.log" -NoTypeInformation
 }
 
 if ($backupForLeicaM) {
@@ -795,6 +923,7 @@ if ($inputDirs.Count -eq 0) {
     throw "No input source specified. Provide at least one -inputDirs path or use -backupForLeicaM."
 }
 
+$inputDirs = @($inputDirs | ForEach-Object { getBackupPath $_ })
 foreach ($inputDir in $inputDirs){
     write-host "Backing up $inputDir to $outputDir"
     if ($copyToPhotosInProgress){
@@ -803,12 +932,10 @@ foreach ($inputDir in $inputDirs){
     backupSource -inputDir $inputDir
 }
 
-$global:backupLog | Export-Csv -Path $global:backupLogPath -Append -NoTypeInformation
-
 # Remove the Leica M staging folder only when every staged file was backed up.
 if ($leicaStagingDir) {
     $leicaFailures = $global:backupLog | Where-Object { $_.inputDir -eq $leicaStagingDir -and $_.Success -ne $true }
-    if (@($leicaFailures).Count -eq 0) {
+    if (@($leicaFailures).Count -eq 0 -and $global:pendingSources -notcontains $leicaStagingDir) {
         try {
             Remove-Item -Path (Split-Path $leicaStagingDir -Parent) -Recurse -Force -ErrorAction Stop
             Write-Host "Removed Leica M staging folder $leicaStagingDir"
@@ -833,7 +960,7 @@ foreach ($inputDir in $inputDirs){
     $fileSuccessCount = $log | Where-Object {$_.Success -eq $true} | Measure-Object | Select-Object -ExpandProperty Count
     $fileErrorCount = $log | Where-Object {$_.Success -eq $false} | Measure-Object | Select-Object -ExpandProperty Count
     $fileExistCount = $log | Where-Object {$_.Success -eq $true -and $_.Message -eq "File already exists"} | Measure-Object | Select-Object -ExpandProperty Count
-    $newFilesCount = $fileCount - $fileExistCount
+    $newFilesCount = $fileSuccessCount - $fileExistCount
     $totalSize = $log | Measure-Object -Property FileSize -Sum | Select-Object -ExpandProperty Sum
 
     Write-Host
@@ -841,11 +968,17 @@ foreach ($inputDir in $inputDirs){
     Write-Host "Started: " $startDate
     Write-host "Ended: " $endDate
     Write-Host "Total Size: " ([math]::Ceiling($totalSize / 1MB)) "MB"
-    Write-Host "Time taken: " (New-TimeSpan -Start $startDate -End $endDate)
+    if ($startDate -and $endDate) {
+        Write-Host "Time taken: " (New-TimeSpan -Start $startDate -End $endDate)
+    }
     $volSeconds = if ($startDate -and $endDate) { ($endDate - $startDate).TotalSeconds } else { 0 }
     $volSpeedMBps = if ($volSeconds -gt 0) { ($totalSize / 1MB) / $volSeconds } else { 0 }
     Write-Host "Transfer Speed: $([math]::Round($volSpeedMBps, 0)) MB/s"
-    Write-Host -ForegroundColor Gray "Backup of $inputDir complete."
+    if ($global:pendingSources -contains $inputDir) {
+        Write-Host -ForegroundColor Yellow "Backup of $inputDir incomplete; unfinished files remain in $global:resumeLogPath."
+    }else{
+        Write-Host -ForegroundColor Gray "Backup of $inputDir complete."
+    }
     Write-Host -ForegroundColor Yellow "$fileCount total files in source."
     if ($newFilesCount -gt 0) {
         Write-Host -ForegroundColor Green "$newFilesCount new files copied."
@@ -878,3 +1011,6 @@ if ($timeTaken -gt 0){
 Write-Host "Total Size (all volumes): " ([math]::Ceiling($overallTotalSize / 1MB)) "MB"
 Write-Output "Total Transfer Speed: $([math]::Round($speedMBps, 0)) MB/s"
 Write-Host "Total Time taken: " (New-TimeSpan -Start $date -End $endDate)
+if ($global:pendingSources.Count -gt 0 -or @($global:backupLog | Where-Object { $_.Success -eq $false }).Count -gt 0) {
+    throw "Backup incomplete. Pending files are saved in $global:resumeLogPath. Rerun with the same options and choose Resume."
+}
