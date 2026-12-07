@@ -459,10 +459,13 @@ function copyFileOfType($inputDir, $file, $type, $parent) {
         $cameraProfile = $global:cameraProfiles | Where-Object {$_.ext -eq [IO.Path]::GetExtension($fileName)}
         $cameraBrand = $cameraProfile.brand
 
-        $filePWD = $file.FullName -replace $inputDir, ""
-        $profilePath = $filePWD -replace $fileName, ""
-
-        $folderName = $outputDir + $global:separator + "Profiles" + $global:separator + $cameraBrand +  $global:separator + $year + $global:separator + $year + "-" + $month + "-" + $day + $global:separator + $profilePath
+        $relativeFilePath = [IO.Path]::GetRelativePath($inputDir, $file.FullName)
+        $profilePath = [IO.Path]::GetDirectoryName($relativeFilePath)
+        $folderName = $outputDir + $global:separator + "Profiles" + $global:separator + $cameraBrand +  $global:separator + $year + $global:separator + $year + "-" + $month + "-" + $day
+        if (-not [string]::IsNullOrEmpty($profilePath)) {
+            $folderName += $global:separator + $profilePath
+        }
+        $folderName += $global:separator
     }
 
     # build up the full path inc filename

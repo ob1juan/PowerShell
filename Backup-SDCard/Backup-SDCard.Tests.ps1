@@ -30,6 +30,10 @@ function assertTrue([bool]$condition, [string]$message) {
 
 function newFixture([string]$name, [datetime]$created, [datetime]$modified) {
     $path = Join-Path $inputDir $name
+    $parentPath = [IO.Path]::GetDirectoryName($path)
+    if (-not (Test-Path -LiteralPath $parentPath)) {
+        New-Item -Path $parentPath -ItemType Directory | Out-Null
+    }
     Set-Content -LiteralPath $path -Value "Fixture: $name"
     $file = Get-Item -LiteralPath $path
     # Override timestamps in memory so the tests don't depend on OS/timezone rules.
@@ -74,6 +78,9 @@ try {
     $profile = newFixture "camera.dat" ([datetime]"2026-10-25") ([datetime]"2026-10-29")
     copyFileOfType -inputDir $inputDir -file $profile -type "profile" -parent "source" | Out-Null
     assertTrue (Test-Path (Join-Path $outputDir "Profiles/Sony/2026/2026-10-25/camera.dat")) "Profile must retain its brand folder and creation date."
+    $nestedProfile = newFixture (Join-Path "camera-settings" "camera[2].dat") ([datetime]"2026-10-25") ([datetime]"2026-10-29")
+    copyFileOfType -inputDir $inputDir -file $nestedProfile -type "profile" -parent "camera-settings" | Out-Null
+    assertTrue (Test-Path -LiteralPath (Join-Path $outputDir "Profiles/Sony/2026/2026-10-25/camera-settings/camera[2].dat")) "Profile paths and names must not be treated as regular expressions."
 
     $oldPhoto = newFixture "old.jpg" ([datetime]"2026-10-24") ([datetime]"2026-10-30")
     $newPhoto = newFixture "new.jpg" ([datetime]"2026-10-26") ([datetime]"2026-10-24")
