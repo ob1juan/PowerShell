@@ -148,7 +148,7 @@ try {
     assertTrue (@($global:backupLog | Where-Object { $_.Message -eq "File already exists" }).Count -eq 2) "Mirror retries must reuse verified primary copies."
     assertTrue (@(Get-ChildItem -LiteralPath $global:photosInProgressDir -File -Recurse).Count -eq 2) "Resume must complete the missing mirror."
 
-    $global:backupLog[-1] | Export-Csv -LiteralPath $global:resumeLogPath -NoTypeInformation
+    $global:backupLog[-1] | Export-Csv -LiteralPath $global:resumeLogPath
     $global:backupLog = @()
     $promptCount = 0
     backupSource -inputDir "$inputDir$global:separator" | Out-Null
@@ -160,7 +160,7 @@ try {
     @(
         [pscustomobject]@{ inputDir = $inputDir; Source = $second.FullName; File = $second.Name; Success = $false }
         [pscustomobject]@{ inputDir = $inputDir; Source = $missing; File = "missing.jpg"; Success = $false }
-    ) | Export-Csv -LiteralPath $global:resumeLogPath -NoTypeInformation
+    ) | Export-Csv -LiteralPath $global:resumeLogPath
     $global:backupLog = @()
     backupSource -inputDir $inputDir | Out-Null
     assertTrue ($global:backupLog.Count -eq 2) "Legacy resume logs must retry Source, not the CSV File/Name fields."

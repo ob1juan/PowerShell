@@ -343,7 +343,7 @@ function saveResumeLog($entries) {
 
     $temporaryPath = "$path.$([guid]::NewGuid()).tmp"
     try {
-        $entries | Export-Csv -LiteralPath $temporaryPath -NoTypeInformation -ErrorAction Stop
+        $entries | Export-Csv -LiteralPath $temporaryPath -ErrorAction Stop
         $stream = [IO.File]::Open($temporaryPath, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::Read)
         try { $stream.Flush($true) } finally { $stream.Dispose() }
         [IO.File]::Move($temporaryPath, $path, $true)
@@ -360,7 +360,7 @@ function writeBackupLog($entry) {
     $entry | Select-Object StartDate, inputDir, File, FileSize, Source, Destination,
         Success, Message, PhotosInProgressDestination, PhotosInProgressSuccess,
         PhotosInProgressMessage, EndDate |
-        Export-Csv -LiteralPath $global:backupLogPath -Append -NoTypeInformation -ErrorAction Stop
+        Export-Csv -LiteralPath $global:backupLogPath -Append -ErrorAction Stop
     $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($global:backupLogPath)
     $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::Read)
     try { $stream.Flush($true) } finally { $stream.Dispose() }
