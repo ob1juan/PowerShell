@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
     Backs up SD card contents to a structured destination directory.
-    Destination dates use each source file's CreationTime, never LastWriteTime.
+    Destination dates use each source file's LastWriteTime.
+    CreationTime is not used because importing or copying a file can reset it.
     Embedded date-taken metadata is not read.
 
 .DESCRIPTION
@@ -29,17 +30,17 @@
     Temp Card Backup, that folder is appended.
 
 .PARAMETER dateFilter
-    Limit which files are imported by their creation date. Accepts the following
+    Limit which files are imported by their last-write date. Accepts the following
     shortcuts (case-insensitive) or an explicit date string (e.g. "2024-01-15"):
 
-        Today          – files created today
-        Past Week      – files created in the last 7 days
-        Past Month     – files created within the last calendar month
-        Past 3 Months  – files created in the last 3 calendar months
-        Past Year      – files created in the last 12 calendar months
+        Today          – files written today
+        Past Week      – files written in the last 7 days
+        Past Month     – files written within the last calendar month
+        Past 3 Months  – files written in the last 3 calendar months
+        Past Year      – files written in the last 12 calendar months
 
     When omitted, all files are processed (existing behaviour).
-    Filtering is based on each file's CreationTime, matching destination dates.
+    Filtering is based on each file's LastWriteTime, matching destination dates.
 
 .PARAMETER backupForOrion
     When specified, JPG files are copied into a dated "Orion" subfolder
@@ -296,7 +297,11 @@ function getDateFilterStart {
 # Resolve the date filter once; $null means no filtering (all files are processed).
 $filterStartDate = getDateFilterStart -filter $dateFilter
 if ($null -ne $filterStartDate) {
-    Write-Host "Date filter active: only files with CreationTime on or after $($filterStartDate.ToString('yyyy-MM-dd')) will be imported."
+    Write-Host "Date filter active: only files with LastWriteTime on or after $($filterStartDate.ToString('yyyy-MM-dd')) will be imported."
+}
+
+function getSourceFileDate($file) {
+    return $file.LastWriteTime
 }
 
 function ensureDirectory($folderPath) {
@@ -440,10 +445,10 @@ function copyVerifiedFile($file, $filePath, $sourceHash, $targetName) {
 }
 
 function copyFileOfType($inputDir, $file, $type, $parent) {
-    $dateCreated = $file.CreationTime
-    $year = $dateCreated.Year
-    $day = (Get-Date -Date $dateCreated).ToString("dd")
-    $month = (Get-Date -Date $dateCreated).ToString("MM")
+    $sourceDate = getSourceFileDate $file
+    $year = $sourceDate.Year
+    $day = $sourceDate.ToString("dd")
+    $month = $sourceDate.ToString("MM")
     $fileName = $file.Name
 
     # Build up a path to where the file should be copied to (e.g. 1_2_Jan) use numbers for ordering and inc month name to make reading easier.
@@ -548,10 +553,10 @@ function getOrionIndex {
 # used instead of silently overwriting unrelated content.
 function copyFileToOrion($inputDir, $file, $parent) {
     $fileName = $file.Name
-    $dateCreated = $file.CreationTime
-    $year = $dateCreated.Year
-    $month = (Get-Date -Date $dateCreated).ToString("MM")
-    $day = (Get-Date -Date $dateCreated).ToString("dd")
+    $sourceDate = getSourceFileDate $file
+    $year = $sourceDate.Year
+    $month = $sourceDate.ToString("MM")
+    $day = $sourceDate.ToString("dd")
 
     $orionFolder = $global:orionBackupDir + $global:separator + $year + $global:separator + $year + "-" + $month + "-" + $day + $global:separator + "Orion"
 
@@ -785,7 +790,7 @@ function backupSource($inputDir){
     $files = @(Get-ChildItem -LiteralPath $inputDir -File -Recurse -ErrorAction Stop)
 
     if ($null -ne $filterStartDate) {
-        $files = $files.Where({ $_.CreationTime -ge $filterStartDate })
+        $files = $files.Where({ (getSourceFileDate $_) -ge $filterStartDate })
         Write-Host "Date filter applied: $($files.Count) file(s) on or after $($filterStartDate.ToString('yyyy-MM-dd')) found in $inputDir."
     }
 

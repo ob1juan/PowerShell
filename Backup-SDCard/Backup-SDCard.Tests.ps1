@@ -36,9 +36,10 @@ function newFixture([string]$name, [datetime]$created, [datetime]$modified) {
     }
     Set-Content -LiteralPath $path -Value "Fixture: $name"
     $file = Get-Item -LiteralPath $path
-    # Override timestamps in memory so the tests don't depend on OS/timezone rules.
+    # CreationTime can vary by filesystem, so model it in memory while persisting
+    # LastWriteTime for paths that backupSource rehydrates with Get-Item.
     $file | Add-Member -NotePropertyName CreationTime -NotePropertyValue $created -Force
-    $file | Add-Member -NotePropertyName LastWriteTime -NotePropertyValue $modified -Force
+    $file.LastWriteTime = $modified
     return $file
 }
 
@@ -49,6 +50,8 @@ $global:separator = [IO.Path]::DirectorySeparatorChar
 $global:photosInProgressDir = Join-Path $testRoot "mirror"
 $global:resumeLogPath = Join-Path $testRoot "resume.csv"
 $global:backupLogPath = Join-Path $testRoot "backup.csv"
+$global:orionBackupDir = Join-Path $testRoot "orion"
+$global:orionIndex = $null
 $global:backupLog = @()
 $global:pendingSources = @()
 $global:cameraProfiles = @(@{ brand = "Sony"; ext = ".dat" })
@@ -58,32 +61,36 @@ $rawFolders = @()
 
 try {
     New-Item -Path $inputDir -ItemType Directory | Out-Null
-    $photo = newFixture "capture.jpg" ([datetime]"2026-10-25T19:37:26") ([datetime]"2026-10-26T00:37:26")
+    $photo = newFixture "capture.jpg" ([datetime]"2026-10-26T00:37:26") ([datetime]"2026-10-25T19:37:26")
     $expectedRelativePath = "2026/2026-10-25/source/jpg/capture.jpg"
     $expectedPath = Join-Path $outputDir $expectedRelativePath
     $expectedMirror = Join-Path $global:photosInProgressDir $expectedRelativePath
 
     copyFileOfType -inputDir $inputDir -file $photo -type "jpg" -parent "source" | Out-Null
-    assertTrue (Test-Path -LiteralPath $expectedPath) "Photo must use its creation date."
-    assertTrue (Test-Path -LiteralPath $expectedMirror) "Mirror must use the same creation date."
-    assertTrue (-not (Test-Path (Join-Path $outputDir "2026/2026-10-26"))) "Modified date must not create a folder."
-    assertTrue ($global:backupLog[-1].Destination -eq $expectedPath) "Log must record the creation-date destination."
+    assertTrue (Test-Path -LiteralPath $expectedPath) "Photo must use its last-write date."
+    assertTrue (Test-Path -LiteralPath $expectedMirror) "Mirror must use the same last-write date."
+    assertTrue (-not (Test-Path (Join-Path $outputDir "2026/2026-10-26"))) "A later creation date must not create a folder."
+    assertTrue ($global:backupLog[-1].Destination -eq $expectedPath) "Log must record the last-write-date destination."
 
-    $photo.LastWriteTime = [datetime]"2026-10-29T01:00:00"
+    $photo | Add-Member -NotePropertyName CreationTime -NotePropertyValue ([datetime]"2026-10-29T01:00:00") -Force
     copyFileOfType -inputDir $inputDir -file $photo -type "jpg" -parent "source" | Out-Null
     assertTrue ($global:backupLog[-1].Message -eq "File already exists") "Rerun must recognize the existing backup."
-    assertTrue (@(Get-ChildItem $outputDir -File -Recurse).Count -eq 1) "Changing modified date must not create duplicates."
+    assertTrue (@(Get-ChildItem $outputDir -File -Recurse).Count -eq 1) "Changing creation date must not create duplicates."
     assertTrue (@(Get-ChildItem $global:photosInProgressDir -File -Recurse).Count -eq 1) "Mirror must not duplicate files either."
 
-    $profile = newFixture "camera.dat" ([datetime]"2026-10-25") ([datetime]"2026-10-29")
+    $orionPhoto = newFixture "orion.jpg" ([datetime]"2026-10-29") ([datetime]"2026-10-25")
+    copyFileToOrion -inputDir $inputDir -file $orionPhoto -parent "source" | Out-Null
+    assertTrue (Test-Path -LiteralPath (Join-Path $global:orionBackupDir "2026/2026-10-25/Orion/orion.jpg")) "Orion backups must use the last-write date."
+
+    $profile = newFixture "camera.dat" ([datetime]"2026-10-29") ([datetime]"2026-10-25")
     copyFileOfType -inputDir $inputDir -file $profile -type "profile" -parent "source" | Out-Null
-    assertTrue (Test-Path (Join-Path $outputDir "Profiles/Sony/2026/2026-10-25/camera.dat")) "Profile must retain its brand folder and creation date."
-    $nestedProfile = newFixture (Join-Path "camera-settings" "camera[2].dat") ([datetime]"2026-10-25") ([datetime]"2026-10-29")
+    assertTrue (Test-Path (Join-Path $outputDir "Profiles/Sony/2026/2026-10-25/camera.dat")) "Profile must retain its brand folder and last-write date."
+    $nestedProfile = newFixture (Join-Path "camera-settings" "camera[2].dat") ([datetime]"2026-10-29") ([datetime]"2026-10-25")
     copyFileOfType -inputDir $inputDir -file $nestedProfile -type "profile" -parent "camera-settings" | Out-Null
     assertTrue (Test-Path -LiteralPath (Join-Path $outputDir "Profiles/Sony/2026/2026-10-25/camera-settings/camera[2].dat")) "Profile paths and names must not be treated as regular expressions."
 
-    $oldPhoto = newFixture "old.jpg" ([datetime]"2026-10-24") ([datetime]"2026-10-30")
-    $newPhoto = newFixture "new.jpg" ([datetime]"2026-10-26") ([datetime]"2026-10-24")
+    $oldPhoto = newFixture "old.jpg" ([datetime]"2026-10-30") ([datetime]"2026-10-24")
+    $newPhoto = newFixture "new.jpg" ([datetime]"2026-10-24") ([datetime]"2026-10-26")
     $filterFiles = @($oldPhoto, $newPhoto)
     function Get-ChildItem {
         param($LiteralPath, [switch]$File, [switch]$Recurse)
@@ -92,14 +99,15 @@ try {
     $filterStartDate = getDateFilterStart "2026-10-26"
     $global:backupLog = @()
     backupSource -inputDir $inputDir | Out-Null
-    assertTrue ($global:backupLog.Count -eq 1 -and $global:backupLog[0].File -eq "new.jpg") "Filter must include creation-date boundary and exclude older files even if recently modified."
+    assertTrue ($global:backupLog.Count -eq 1 -and $global:backupLog[0].File -eq "new.jpg") "Filter must use last-write date instead of a later creation date."
+    assertTrue ($global:backupLog[0].Destination -like "*2026-10-26*") "Filtered backup destination must use the selected last-write date."
 
     $filterStartDate = $null
     $global:backupLog = @()
     backupSource -inputDir $inputDir | Out-Null
     assertTrue ($global:backupLog.Count -eq 2) "Omitting the filter must still process all files."
     Remove-Item Function:Get-ChildItem
-    Write-Host "Creation-date regression tests passed."
+    Write-Host "File-date regression tests passed."
 
     $inputDir = Join-Path $testRoot "resume-source"
     $outputDir = Join-Path $testRoot "resume-backup"
