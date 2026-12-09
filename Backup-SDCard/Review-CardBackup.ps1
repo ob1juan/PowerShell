@@ -12,6 +12,9 @@
     Missing destinations and checksum conflicts are only reported. The script
     never copies over a Card Backup file or deletes input.
 
+    Folders named to-be-recycled are excluded at every depth without scanning
+    their contents. An input folder inside a recycled folder is also skipped.
+
     Displays scanning status, the current file, per-file results, and overall
     review progress with estimated time remaining, including when using -WhatIf.
     Estimates use elapsed time per completed file and update at file boundaries.
@@ -107,6 +110,33 @@ function Split-RelativePath([string]$path) {
     }
 
     return @($path -split '[\\/]' | Where-Object { $_ -ne "" })
+}
+
+function Get-ReviewFile([string]$inputRoot) {
+    if ((Split-RelativePath -path $inputRoot) -contains "to-be-recycled") {
+        Write-Host "Skipping excluded recycle input '$inputRoot'."
+        return
+    }
+
+    $directories = [Collections.Generic.Stack[string]]::new()
+    $directories.Push($inputRoot)
+    while ($directories.Count -gt 0) {
+        $directory = $directories.Pop()
+        foreach ($item in (Get-ChildItem -LiteralPath $directory -ErrorAction Stop)) {
+            if ($item.PSIsContainer) {
+                if ($item.Name -eq "to-be-recycled") {
+                    Write-Host "Skipping recycle folder '$($item.FullName)'."
+                    continue
+                }
+                if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    $directories.Push($item.FullName)
+                }
+            }
+            elseif ($item -is [IO.FileInfo]) {
+                $item
+            }
+        }
+    }
 }
 
 function Get-SourceContext(
@@ -271,10 +301,9 @@ try {
     Write-Progress -Activity $progressActivity -Status "Scanning input files... | ETA: calculating..." -SecondsRemaining -1
 
     $files = @(
-        Get-ChildItem -LiteralPath $resolvedInputFolder -File -Recurse -ErrorAction Stop |
+        Get-ReviewFile -inputRoot $resolvedInputFolder |
             Where-Object {
-                -not (Test-SamePath -firstPath $_.FullName -secondPath $resolvedLogPath) -and
-                -not (Test-PathWithin -root $resolvedRecycleFolder -path $_.FullName)
+                -not (Test-SamePath -firstPath $_.FullName -secondPath $resolvedLogPath)
             }
     )
     Write-Host "Found $($files.Count) file(s) to review."

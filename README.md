@@ -7,6 +7,9 @@ dated, extension-based folders and verifies copies with MD5 checksums.
 [Review-CardBackup.ps1](Backup-SDCard/Review-CardBackup.ps1) checks the same
 destinations and moves verified input duplicates into `to-be-recycled`.
 Missing or mismatched backups are left unchanged; use `-WhatIf` to preview a review.
+Reviews skip folders named `to-be-recycled` (case-insensitive) at every depth,
+without scanning their contents. Inputs inside such folders are also skipped;
+excluded files do not affect review counts, progress, or ETA.
 Reviews show scanning status, each filename and outcome, and a file-count/percentage
 progress bar, including in `-WhatIf` mode. The pipeline summary and CSV audit format
 are unchanged.

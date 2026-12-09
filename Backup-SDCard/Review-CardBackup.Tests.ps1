@@ -284,6 +284,63 @@ try {
         @($records | Where-Object { $_.Action -eq "ChecksumMismatch" }).Count -eq 1
     ) "Each checksum mismatch must be logged."
 
+    $exclusionRoot = Join-Path $testRoot "exclusion-input"
+    $excludedSources = @(
+        (Join-PathParts -root $exclusionRoot -parts @("to-be-recycled", "DCIM", "root-recycled.jpg")),
+        (Join-PathParts -root $exclusionRoot -parts @("2026", "2026-12-07", "to-be-recycled", "DCIM", "nested-recycled.jpg")),
+        (Join-PathParts -root $exclusionRoot -parts @("older", "TO-BE-RECYCLED", "DCIM", "case-recycled.jpg"))
+    )
+    foreach ($source in $excludedSources) {
+        New-File -path $source -content "Previously recycled duplicate" -modified ([datetime]"2026-10-25")
+        $destination = Join-PathParts -root $cardBackupFolder -parts @(
+            "2026", "2026-10-25", "DCIM", "jpg", ([IO.Path]::GetFileName($source))
+        )
+        Copy-File -source $source -destination $destination
+    }
+    $activeSource = Join-PathParts -root $exclusionRoot -parts @(
+        "to-be-recycled-keep", "DCIM", "active.jpg"
+    )
+    $activeDestination = Join-PathParts -root $cardBackupFolder -parts @(
+        "2026", "2026-10-25", "DCIM", "jpg", "active.jpg"
+    )
+    New-File -path $activeSource -content "Active duplicate" -modified ([datetime]"2026-10-25")
+    Copy-File -source $activeSource -destination $activeDestination
+    $exclusionLog = Join-Path $testRoot "excluded-review.csv"
+    foreach ($dryRun in @($true, $false)) {
+        $exclusionReview = Invoke-ReviewWithProgress -parameters @{
+            inputFolder = $exclusionRoot
+            cardBackupFolder = $cardBackupFolder
+            logPath = $exclusionLog
+            WhatIf = $dryRun
+        }
+        Assert-ReviewProgress -review $exclusionReview
+        Assert-True ($exclusionReview.Result.Reviewed -eq 1) "Recycled files at any depth must be excluded from review and progress totals."
+        Assert-True (
+            $exclusionReview.Progress.CurrentOperation -contains $activeSource
+        ) "Similarly named folders must still be reviewed."
+        Assert-True (
+            (Test-Path -LiteralPath $activeSource) -eq $dryRun
+        ) "Only the active duplicate may be moved, and only outside WhatIf."
+        foreach ($source in $excludedSources) {
+            Assert-True (Test-Path -LiteralPath $source) "Previously recycled files must remain untouched."
+        }
+    }
+    Assert-True (
+        @(Import-Csv -LiteralPath $exclusionLog | Where-Object { $_.Source -in $excludedSources }).Count -eq 0
+    ) "Excluded recycled files must not have review audit records."
+
+    $recycledRoot = Join-Path $exclusionRoot "to-be-recycled"
+    foreach ($excludedInput in @($recycledRoot, (Join-Path $recycledRoot "DCIM"))) {
+        $excludedReview = Invoke-ReviewWithProgress -parameters @{
+            inputFolder = $excludedInput
+            cardBackupFolder = $cardBackupFolder
+            logPath = (Join-Path $testRoot "direct-recycled-review.csv")
+            WhatIf = $true
+        }
+        Assert-ReviewProgress -review $excludedReview
+        Assert-True ($excludedReview.Result.Reviewed -eq 0) "Direct inputs inside recycled folders must not review any files."
+    }
+
     $defaultInputRoot = Join-Path $testRoot "default-input"
     $defaultSource = Join-PathParts -root $defaultInputRoot -parts @("DCIM", "default.jpg")
     $defaultDestination = Join-PathParts -root $cardBackupFolder -parts @(
