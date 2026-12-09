@@ -71,7 +71,7 @@ param (
 
 $ErrorActionPreference = "Stop"
 
-Import-Module -Name (Join-Path $PSScriptRoot "CardBackup.Environment.psm1") -ErrorAction Stop
+Import-Module -Name (Join-Path $PSScriptRoot "CardBackup.Environment.psm1") -Force -ErrorAction Stop
 Import-Module -Name (Join-Path $PSScriptRoot "CardBackup.Paths.psm1") -ErrorAction Stop
 
 $folders = Resolve-CardBackupFolders -outputDir $cardBackupFolder -orionBackupPath $orionBackupPath

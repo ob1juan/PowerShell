@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = "Stop"
 $scriptPath = (Resolve-Path -LiteralPath $scriptPath).Path
 $environmentModulePath = Join-Path (Split-Path -Parent $scriptPath) "CardBackup.Environment.psm1"
-$environmentModule = Import-Module -Name $environmentModulePath -PassThru -ErrorAction Stop
+Import-Module -Name $environmentModulePath -ErrorAction Stop
 
 function Assert-True([bool]$condition, [string]$message) {
     if (-not $condition) {
@@ -39,7 +39,7 @@ function Join-PathParts([string]$root, [string[]]$parts) {
     return $path
 }
 
-function Invoke-ReviewWithProgress([hashtable]$parameters) {
+function Invoke-ReviewWithProgress([hashtable]$parameters, [string]$reviewScriptPath = $scriptPath) {
     $progressRecords = [Collections.Generic.List[object]]::new()
     function Write-Progress {
         [CmdletBinding()]
@@ -65,7 +65,7 @@ function Invoke-ReviewWithProgress([hashtable]$parameters) {
     }
 
     $messages = @()
-    $result = & $scriptPath @parameters -InformationVariable messages
+    $result = & $reviewScriptPath @parameters -InformationVariable messages
     return [pscustomobject]@{
         Result = $result
         Progress = $progressRecords.ToArray()
@@ -432,32 +432,29 @@ try {
     )
     New-File -path $defaultSource -content "default folder" -modified ([datetime]"2026-10-25")
     Copy-File -source $defaultSource -destination $defaultDestination
-    $testDefaults = (Get-CardBackupDefaultFolders).PSObject.Copy()
-    $testDefaults.OutputDir = $cardBackupFolder
-    $originalDefaults = & $environmentModule { ${function:Get-CardBackupDefaultFolders} }
-    try {
-        # Substitute only the default root so this test never uses a real backup volume.
-        & $environmentModule {
-            param($defaults)
-            $script:testDefaultFolders = $defaults
-            function script:Get-CardBackupDefaultFolders { return $script:testDefaultFolders }
-        } $testDefaults
-        $defaultResult = & $scriptPath -inputFolder $defaultInputRoot
-        Assert-True ($defaultResult.CardBackupFolder -eq $cardBackupFolder) "Omitting cardBackupFolder must use the shared platform default."
-        Assert-True ($defaultResult.Moved -eq 1) "Default-folder review must still checksum-verify and recycle duplicates."
-        Assert-True (Test-Path -LiteralPath $defaultResult.LogPath) "Omitting logPath must retain the input-folder audit log."
-        $emptyReview = Invoke-ReviewWithProgress -parameters @{ inputFolder = $defaultInputRoot }
-        $rerun = $emptyReview.Result
-        Assert-ReviewProgress -review $emptyReview
-        Assert-True ($rerun.Reviewed -eq 0) "Reruns must exclude the default audit log and recycled files."
-    }
-    finally {
-        & $environmentModule {
-            param($definition)
-            ${function:script:Get-CardBackupDefaultFolders} = $definition
-            Remove-Variable -Name testDefaultFolders -Scope Script
-        } $originalDefaults
-    }
+    $defaultScriptDirectory = Join-Path $testRoot "default-scripts"
+    New-Item -Path $defaultScriptDirectory -ItemType Directory | Out-Null
+    Copy-Item -LiteralPath @(
+        $scriptPath, (Join-Path (Split-Path -Parent $scriptPath) "CardBackup.Paths.psm1")
+    ) -Destination $defaultScriptDirectory
+    # Persist the fixture default so module reloads never use a real backup volume.
+    $defaultModule = @(
+        (Get-Content -LiteralPath $environmentModulePath -Raw)
+        '$script:testDefaultFolders = Get-CardBackupDefaultFolders'
+        "`$script:testDefaultFolders.OutputDir = '$($cardBackupFolder.Replace("'", "''"))'"
+        'function Get-CardBackupDefaultFolders { return $script:testDefaultFolders }'
+    ) -join [Environment]::NewLine
+    Set-Content -LiteralPath (Join-Path $defaultScriptDirectory "CardBackup.Environment.psm1") -Value $defaultModule
+    $defaultScriptPath = Join-Path $defaultScriptDirectory "Review-CardBackup.ps1"
+    $defaultResult = & $defaultScriptPath -inputFolder $defaultInputRoot
+    Assert-True ($defaultResult.CardBackupFolder -eq $cardBackupFolder) "Omitting cardBackupFolder must use the shared platform default."
+    Assert-True ($defaultResult.Moved -eq 1) "Default-folder review must still checksum-verify and recycle duplicates."
+    Assert-True (Test-Path -LiteralPath $defaultResult.LogPath) "Omitting logPath must retain the input-folder audit log."
+    $emptyReview = Invoke-ReviewWithProgress -reviewScriptPath $defaultScriptPath `
+        -parameters @{ inputFolder = $defaultInputRoot }
+    $rerun = $emptyReview.Result
+    Assert-ReviewProgress -review $emptyReview
+    Assert-True ($rerun.Reviewed -eq 0) "Reruns must exclude the default audit log and recycled files."
     Write-Host "Review-CardBackup regression tests passed."
 }
 finally {

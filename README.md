@@ -40,6 +40,10 @@ modules beside the scripts when copying them elsewhere:
   path normalization, media/profile classification, and the shared
   LastWriteTime-based destination layout, including Orion folders.
 
+Both scripts reload the environment module on each run so existing PowerShell
+sessions use updated progress helpers instead of a cached older module. When
+copying updates elsewhere, update the sibling modules along with the scripts.
+
 `-outputDir` for backup and `-cardBackupFolder` for review are optional and use
 the same platform default:
 

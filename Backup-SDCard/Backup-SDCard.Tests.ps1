@@ -361,6 +361,43 @@ try {
     $entryLog = @(Import-Csv -LiteralPath $global:backupLogPath)
     assertTrue ($entryLog.Count -eq 2 -and $entryLog[-1].Success -eq "True") "Resumption must append success without losing the original failure."
 
+    $cachedReviewPath = Join-Path $isolatedScriptDirectory "Review-CardBackup.ps1"
+    Copy-Item -LiteralPath (Join-Path $scriptDirectory "Review-CardBackup.ps1") -Destination $cachedReviewPath
+    $cachedRunnerPath = Join-Path $testRoot "cached-environment.ps1"
+    $cachedRunner = {
+        param($entryPoint, $scripts, $currentModulePath, $source, $destination)
+        $ErrorActionPreference = "Stop"
+        $modulePath = Join-Path $scripts "CardBackup.Environment.psm1"
+        $currentModule = Get-Content -LiteralPath $currentModulePath -Raw
+        $olderModule = $currentModule.Replace(", Get-CardBackupProgress", "")
+        Set-Content -LiteralPath $modulePath -Value $olderModule
+        $cachedModule = Import-Module -Name $modulePath -Force -PassThru -ErrorAction Stop
+        if ($cachedModule.ExportedFunctions.ContainsKey("Get-CardBackupProgress")) {
+            throw "The cached-module fixture must not export the progress helper."
+        }
+        Set-Content -LiteralPath $modulePath -Value $currentModule
+
+        if ($entryPoint -eq "Backup") {
+            & (Join-Path $scripts "Backup-SDCard.ps1") -inputDirs $source -outputDir $destination | Out-Null
+        }
+        else {
+            $review = & (Join-Path $scripts "Review-CardBackup.ps1") `
+                -inputFolder $source -cardBackupFolder $destination -WhatIf
+            if ($review.Reviewed -ne 1 -or $review.WouldMove -ne 1) {
+                throw "Review must still identify the duplicate after refreshing a cached module."
+            }
+        }
+    }
+    Set-Content -LiteralPath $cachedRunnerPath -Value $cachedRunner.ToString()
+    $pwshPath = (Get-Process -Id $PID).Path
+    foreach ($entryPoint in @("Backup", "Review")) {
+        $cachedOutput = @(& $pwshPath -NoLogo -NoProfile -File $cachedRunnerPath `
+            -entryPoint $entryPoint -scripts $isolatedScriptDirectory `
+            -currentModulePath $environmentModulePath -source $entrySource `
+            -destination $entryDestination 2>&1)
+        assertTrue ($LASTEXITCODE -eq 0) "$entryPoint must refresh an older cached environment module: $($cachedOutput -join [Environment]::NewLine)"
+    }
+
     $killSource = Join-Path $testRoot "killed-source"
     $killDestination = Join-Path $testRoot "killed-backup"
     $killResume = Join-Path $testRoot "killed-resume.csv"

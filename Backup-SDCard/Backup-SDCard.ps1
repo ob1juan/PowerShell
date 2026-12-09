@@ -87,7 +87,7 @@ param (
     [switch]
     $backupForLeicaM
 )
-Import-Module -Name (Join-Path $PSScriptRoot "CardBackup.Environment.psm1") -ErrorAction Stop
+Import-Module -Name (Join-Path $PSScriptRoot "CardBackup.Environment.psm1") -Force -ErrorAction Stop
 Import-Module -Name (Join-Path $PSScriptRoot "CardBackup.Paths.psm1") -ErrorAction Stop
 
 $date = Get-Date
