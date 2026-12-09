@@ -34,6 +34,48 @@ function assertTrue([bool]$condition, [string]$message) {
     }
 }
 
+$progressRecords = [Collections.Generic.List[object]]::new()
+function Write-Progress {
+    [CmdletBinding()]
+    param(
+        [string]$Activity,
+        [string]$Status,
+        [string]$CurrentOperation,
+        [ValidateRange(-1, 100)]
+        [int]$PercentComplete = -1,
+        [ValidateRange(-1, [int]::MaxValue)]
+        [int]$SecondsRemaining = -1,
+        [switch]$Completed
+    )
+
+    $progressRecords.Add([pscustomobject]@{
+        Status = $Status
+        CurrentOperation = $CurrentOperation
+        PercentComplete = $PercentComplete
+        SecondsRemaining = $SecondsRemaining
+        Completed = [bool]$Completed
+    })
+}
+
+function assertBackupProgress([int]$expectedFiles) {
+    assertTrue ($progressRecords.Count -gt 0 -and $progressRecords[-1].Completed) "Backup progress must be cleared on completion."
+    $updates = @($progressRecords | Where-Object { -not $_.Completed })
+    if ($expectedFiles -eq 0) {
+        assertTrue ($updates.Count -eq 0) "Empty sources must not calculate per-file estimates."
+        return
+    }
+
+    assertTrue ($updates[0].PercentComplete -eq 0 -and $updates[0].SecondsRemaining -eq -1) "Each source must start with zero completed files and an unknown ETA."
+    assertTrue ($updates[-1].PercentComplete -eq 100 -and $updates[-1].SecondsRemaining -eq 0) "Backup progress must finish only after all attempts are logged."
+    assertTrue (@($updates.CurrentOperation | Sort-Object -Unique).Count -eq $expectedFiles) "Progress must cover the selected source or resume files."
+    foreach ($update in $updates) {
+        assertTrue ($update.Status -like "* of $expectedFiles file(s) processed | ETA: *") "Progress status must show the selected file total and ETA."
+        if ($update.PercentComplete -gt 0 -and $update.PercentComplete -lt 100) {
+            assertTrue ($update.SecondsRemaining -gt 0) "Unfinished backups must estimate time remaining after a file finishes."
+        }
+    }
+}
+
 function newFixture([string]$name, [datetime]$created, [datetime]$modified) {
     $path = Join-Path $inputDir $name
     $parentPath = [IO.Path]::GetDirectoryName($path)
@@ -65,6 +107,25 @@ $rawFolders = @()
 
 try {
     New-Item -Path $inputDir -ItemType Directory | Out-Null
+    $progressCases = @(
+        @{ Completed = 0; Total = 4; Elapsed = 20; Seconds = -1; Percent = 0; ETA = "calculating..." },
+        @{ Completed = 2; Total = 5; Elapsed = 20; Seconds = 30; Percent = 40; ETA = "00:00:30" },
+        @{ Completed = 5; Total = 5; Elapsed = 50; Seconds = 0; Percent = 100; ETA = "00:00:00" },
+        @{ Completed = 1; Total = 2; Elapsed = 0; Seconds = -1; Percent = 50; ETA = "calculating..." },
+        @{ Completed = 1; Total = 2; Elapsed = 0.05; Seconds = 1; Percent = 50; ETA = "00:00:01" },
+        @{ Completed = 199; Total = 200; Elapsed = 199; Seconds = 1; Percent = 99; ETA = "00:00:01" },
+        @{ Completed = 1; Total = 2; Elapsed = 90000; Seconds = 90000; Percent = 50; ETA = "25:00:00" },
+        @{ Completed = 1; Total = 3; Elapsed = [int]::MaxValue; Seconds = [int]::MaxValue; Percent = 33; ETA = "596523:14:07" }
+    )
+    foreach ($case in $progressCases) {
+        $progress = Get-CardBackupProgress `
+            -completedFiles $case.Completed -totalFiles $case.Total `
+            -elapsed ([timespan]::FromSeconds($case.Elapsed)) -status "Processing files"
+        assertTrue ($progress.SecondsRemaining -eq $case.Seconds) "ETA must use completed-file timing, round up, and fit the native progress range."
+        assertTrue ($progress.PercentComplete -eq $case.Percent) "Progress must not reach 100 before all files finish."
+        assertTrue ($progress.Status -eq "Processing files | ETA: $($case.ETA)") "ETA must be visible and preserve durations longer than one day."
+    }
+
     $platformCases = @(
         @{
             Platform = "MacOS"
@@ -139,13 +200,17 @@ try {
     }
     $filterStartDate = getDateFilterStart "2026-10-26"
     $global:backupLog = @()
+    $progressRecords.Clear()
     backupSource -inputDir $inputDir | Out-Null
+    assertBackupProgress -expectedFiles 1
     assertTrue ($global:backupLog.Count -eq 1 -and $global:backupLog[0].File -eq "new.jpg") "Filter must use last-write date instead of a later creation date."
     assertTrue ($global:backupLog[0].Destination -like "*2026-10-26*") "Filtered backup destination must use the selected last-write date."
 
     $filterStartDate = $null
     $global:backupLog = @()
+    $progressRecords.Clear()
     backupSource -inputDir $inputDir | Out-Null
+    assertBackupProgress -expectedFiles 2
     assertTrue ($global:backupLog.Count -eq 2) "Omitting the filter must still process all files."
     Remove-Item Function:Get-ChildItem
     Write-Host "File-date regression tests passed."
@@ -163,12 +228,17 @@ try {
         throw "Simulated interruption after logging the first file."
     }
     $interrupted = $false
+    $progressRecords.Clear()
     try { backupSource -inputDir $inputDir | Out-Null }
     catch {
         if ($_.Exception.Message -notlike "Simulated interruption*") { throw }
         $interrupted = $true
     }
     assertTrue $interrupted "An incomplete run must stop explicitly."
+    assertTrue ($progressRecords[-1].Completed) "Interrupted backups must clear the progress bar."
+    assertTrue (
+        @($progressRecords | Where-Object { -not $_.Completed -and $_.PercentComplete -eq 100 }).Count -eq 0
+    ) "An interrupted log write must not count the file as finished."
     $pending = @(Import-Csv -LiteralPath $global:resumeLogPath)
     assertTrue ($pending.Count -eq 2) "Checkpoint must include the in-flight and unprocessed files before copying."
     $persisted = @(Import-Csv -LiteralPath $global:backupLogPath)
@@ -184,7 +254,9 @@ try {
         return "Resume"
     }
     $global:backupLog = @()
+    $progressRecords.Clear()
     backupSource -inputDir $inputDir | Out-Null
+    assertBackupProgress -expectedFiles 2
     assertTrue ($promptCount -eq 1) "A single-source unfinished backup must offer resumption."
     assertTrue ($global:backupLog.Count -eq 2) "Resume must reload both pending paths as files."
     assertTrue (@($global:backupLog | Where-Object { $_.Success -ne $true }).Count -eq 0) "Resumed files must verify successfully."
@@ -207,7 +279,9 @@ try {
     $global:backupLog[-1] | Export-Csv -LiteralPath $global:resumeLogPath
     $global:backupLog = @()
     $promptCount = 0
+    $progressRecords.Clear()
     backupSource -inputDir "$inputDir$global:separator" | Out-Null
+    assertBackupProgress -expectedFiles 1
     assertTrue ($promptCount -eq 1 -and $global:backupLog.Count -eq 1) "A single pending file must resume even when the source has a trailing separator."
     assertTrue (-not (Test-Path -LiteralPath $global:resumeLogPath)) "A successful single-file resume must remove its stale checkpoint."
 
@@ -218,7 +292,9 @@ try {
         [pscustomobject]@{ inputDir = $inputDir; Source = $missing; File = "missing.jpg"; Success = $false }
     ) | Export-Csv -LiteralPath $global:resumeLogPath
     $global:backupLog = @()
+    $progressRecords.Clear()
     backupSource -inputDir $inputDir | Out-Null
+    assertBackupProgress -expectedFiles 2
     assertTrue ($global:backupLog.Count -eq 2) "Legacy resume logs must retry Source, not the CSV File/Name fields."
     assertTrue ($global:backupLog[-1].Success -eq $false -and $global:backupLog[-1].Message -like "*missing.jpg*") "Missing sources must produce explicit failure logs."
     $pending = @(Import-Csv -LiteralPath $global:resumeLogPath)
@@ -293,7 +369,8 @@ try {
     New-Item -Path $killSource -ItemType Directory | Out-Null
     Set-Content -LiteralPath (Join-Path $killSource "first.jpg") -Value "First file"
     Set-Content -LiteralPath (Join-Path $killSource "second.jpg") -Value "Unprocessed file"
-    $childScript = "Import-Module -Name '$($pathsModulePath.Replace("'", "''"))' -ErrorAction Stop" +
+    $childScript = "Import-Module -Name '$($environmentModulePath.Replace("'", "''"))' -ErrorAction Stop" +
+        [Environment]::NewLine + "Import-Module -Name '$($pathsModulePath.Replace("'", "''"))' -ErrorAction Stop" +
         [Environment]::NewLine + ($functions.Extent.Text -join [Environment]::NewLine) + @'
 
 $global:backupLog = @()
@@ -354,7 +431,9 @@ backupSource -inputDir $killSource
 
     $emptySource = Join-Path $testRoot "empty-source"
     New-Item -Path $emptySource -ItemType Directory | Out-Null
+    $progressRecords.Clear()
     & $isolatedScriptPath -inputDirs $emptySource -outputDir $entryDestination | Out-Null
+    assertBackupProgress -expectedFiles 0
     assertTrue (-not (Test-Path -LiteralPath $global:resumeLogPath)) "An empty source must complete without creating phantom pending entries."
     assertTrue ($global:backupLog.Count -eq 0) "An empty source must not produce a phantom failed attempt."
     Write-Host "Backup resumption regression tests passed."

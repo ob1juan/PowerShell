@@ -11,12 +11,20 @@ Reviews show scanning status, each filename and outcome, and a file-count/percen
 progress bar, including in `-WhatIf` mode. The pipeline summary and CSV audit format
 are unchanged.
 
+Both progress bars show `ETA: HH:MM:SS` (estimated time remaining), initially
+`calculating...` until a file finishes. Estimates update at file boundaries using
+average elapsed time per completed file, including verification and logging.
+Backup ETAs cover the current source's filtered/resume selection, including any
+mirror copies, and exclude discovery, prompts, and camera downloads. Mixed file
+sizes and changing drive speeds can make estimates fluctuate.
+
 Both scripts import these sibling modules using `$PSScriptRoot`, so keep the
 modules beside the scripts when copying them elsewhere:
 
 - [CardBackup.Environment.psm1](Backup-SDCard/CardBackup.Environment.psm1):
   OS discovery, default folders, literal shell-quote trimming, the
-  `Temp Card Backup` mirror folder, and the Orion root fallback.
+  `Temp Card Backup` mirror folder, the Orion root fallback, and shared
+  progress/ETA calculations.
 - [CardBackup.Paths.psm1](Backup-SDCard/CardBackup.Paths.psm1):
   path normalization, media/profile classification, and the shared
   LastWriteTime-based destination layout, including Orion folders.

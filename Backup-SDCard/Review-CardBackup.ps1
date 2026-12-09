@@ -13,7 +13,8 @@
     never copies over a Card Backup file or deletes input.
 
     Displays scanning status, the current file, per-file results, and overall
-    review progress, including when using -WhatIf.
+    review progress with estimated time remaining, including when using -WhatIf.
+    Estimates use elapsed time per completed file and update at file boundaries.
 
 .PARAMETER inputFolder
     Folder containing files to review. Files may also come from a date folder
@@ -255,6 +256,7 @@ if (
 
 $progressActivity = "Reviewing Card Backup files"
 $reviewed = 0
+$reviewTimer = [Diagnostics.Stopwatch]::new()
 $counts = @{
     AlreadyCorrect = 0
     MovedToRecycle = 0
@@ -266,7 +268,7 @@ $counts = @{
 
 try {
     Write-Host "Scanning files in '$resolvedInputFolder'..."
-    Write-Progress -Activity $progressActivity -Status "Scanning input files..."
+    Write-Progress -Activity $progressActivity -Status "Scanning input files... | ETA: calculating..." -SecondsRemaining -1
 
     $files = @(
         Get-ChildItem -LiteralPath $resolvedInputFolder -File -Recurse -ErrorAction Stop |
@@ -276,14 +278,16 @@ try {
             }
     )
     Write-Host "Found $($files.Count) file(s) to review."
+    $reviewTimer.Start()
 
     foreach ($file in $files) {
         Write-Host "[$($reviewed + 1)/$($files.Count)] Reviewing '$($file.FullName)'"
-        Write-Progress `
-            -Activity $progressActivity `
-            -Status "$reviewed of $($files.Count) file(s) reviewed" `
-            -CurrentOperation $file.FullName `
-            -PercentComplete ([int][Math]::Floor(100 * $reviewed / $files.Count))
+        $progress = Get-CardBackupProgress `
+            -completedFiles $reviewed `
+            -totalFiles $files.Count `
+            -elapsed $reviewTimer.Elapsed `
+            -status "$reviewed of $($files.Count) file(s) reviewed"
+        Write-Progress -Activity $progressActivity -CurrentOperation $file.FullName @progress
 
         $expectedDestination = $null
         try {
@@ -407,15 +411,17 @@ try {
         }
         finally {
             $reviewed++
-            Write-Progress `
-                -Activity $progressActivity `
-                -Status "$reviewed of $($files.Count) file(s) reviewed" `
-                -CurrentOperation $file.FullName `
-                -PercentComplete ([int][Math]::Floor(100 * $reviewed / $files.Count))
+            $progress = Get-CardBackupProgress `
+                -completedFiles $reviewed `
+                -totalFiles $files.Count `
+                -elapsed $reviewTimer.Elapsed `
+                -status "$reviewed of $($files.Count) file(s) reviewed"
+            Write-Progress -Activity $progressActivity -CurrentOperation $file.FullName @progress
         }
     }
 }
 finally {
+    $reviewTimer.Stop()
     Write-Progress -Activity $progressActivity -Completed
 }
 

@@ -13,6 +13,9 @@
     Each completed attempt is appended to ~/Backup-SDCard-Log.log. Files remain
     pending until all requested copies verify and their result is logged.
 
+    The per-source progress bar estimates remaining time from completed files,
+    including copy verification, optional mirroring, and logging.
+
 .PARAMETER inputDirs
     One or more source directories to back up (e.g. the SD card root).
 
@@ -656,65 +659,84 @@ function backupSource($inputDir){
     })
     saveResumeLog -entries @($otherResume + $pending)
 
-    foreach ($fileSource in $filePaths) {
-        $startDate = Get-Date
-        $logCount = $global:backupLog.Count
-        try {
-            # CSV entries contain paths, not FileInfo objects; reload metadata on every attempt.
-            $f = Get-Item -LiteralPath $fileSource -ErrorAction Stop
-            if ($f -isnot [IO.FileInfo]) {
-                throw "Source '$fileSource' is not a file."
-            }
-            $fileCount++
-            $fileName = $f.Name
-            $parent = $f.Directory.BaseName
-            $category = Get-CardBackupFileCategory -file $f
-            $perct = ($fileCount / $filePaths.Count) * 100
-            Write-Progress -Activity "Progress" -Status "Copying" -PercentComplete $perct
+    $progressActivity = "Backing up '$inputDir'"
+    $progressTimer = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        foreach ($fileSource in $filePaths) {
+            $progress = Get-CardBackupProgress `
+                -completedFiles $fileCount `
+                -totalFiles $filePaths.Count `
+                -elapsed $progressTimer.Elapsed `
+                -status "$fileCount of $($filePaths.Count) file(s) processed"
+            Write-Progress -Activity $progressActivity -CurrentOperation $fileSource @progress
 
-            if ($backupForOrion -and $category.Type -eq "jpg") {
-                copyFileToOrion -inputDir $inputDir -file $f -parent $parent
-            }
-            else {
-                copyFileOfType -inputDir $inputDir -file $f -type $category.Type -parent $parent
-                if ($category.Type -eq "raw") {
-                    $rawFileCount++
+            $startDate = Get-Date
+            $logCount = $global:backupLog.Count
+            try {
+                # CSV entries contain paths, not FileInfo objects; reload metadata on every attempt.
+                $f = Get-Item -LiteralPath $fileSource -ErrorAction Stop
+                if ($f -isnot [IO.FileInfo]) {
+                    throw "Source '$fileSource' is not a file."
+                }
+                $fileName = $f.Name
+                $parent = $f.Directory.BaseName
+                $category = Get-CardBackupFileCategory -file $f
+
+                if ($backupForOrion -and $category.Type -eq "jpg") {
+                    copyFileToOrion -inputDir $inputDir -file $f -parent $parent
+                }
+                else {
+                    copyFileOfType -inputDir $inputDir -file $f -type $category.Type -parent $parent
+                    if ($category.Type -eq "raw") {
+                        $rawFileCount++
+                    }
                 }
             }
-        }
-        catch {
-            $message = "Could not back up '$fileSource'. $($_.Exception.Message)"
-            Write-Host -ForegroundColor Red $message
-            $global:backupLog += [pscustomobject]@{
-                StartDate = $startDate
-                inputDir = $inputDir
-                File = [IO.Path]::GetFileName($fileSource)
-                FileSize = 0
-                Source = $fileSource
-                Destination = $null
-                Success = $false
-                Message = $message
-                PhotosInProgressDestination = $null
-                PhotosInProgressSuccess = $null
-                PhotosInProgressMessage = $null
-                EndDate = Get-Date
+            catch {
+                $message = "Could not back up '$fileSource'. $($_.Exception.Message)"
+                Write-Host -ForegroundColor Red $message
+                $global:backupLog += [pscustomobject]@{
+                    StartDate = $startDate
+                    inputDir = $inputDir
+                    File = [IO.Path]::GetFileName($fileSource)
+                    FileSize = 0
+                    Source = $fileSource
+                    Destination = $null
+                    Success = $false
+                    Message = $message
+                    PhotosInProgressDestination = $null
+                    PhotosInProgressSuccess = $null
+                    PhotosInProgressMessage = $null
+                    EndDate = Get-Date
+                }
             }
-        }
 
-        $results = @($global:backupLog | Select-Object -Skip $logCount)
-        if ($results.Count -eq 0) {
-            throw "No backup result was recorded for '$fileSource'."
-        }
-        foreach ($result in $results) {
-            writeBackupLog -entry $result
-        }
-        # A file is no longer pending only after all copies verify and its log is durable.
-        if (@($results | Where-Object { $_.Success -ne $true }).Count -eq 0) {
-            $pending = @($pending | Where-Object { $_.Source -ne $fileSource })
-            saveResumeLog -entries @($otherResume + $pending)
+            $results = @($global:backupLog | Select-Object -Skip $logCount)
+            if ($results.Count -eq 0) {
+                throw "No backup result was recorded for '$fileSource'."
+            }
+            foreach ($result in $results) {
+                writeBackupLog -entry $result
+            }
+            # A file is no longer pending only after all copies verify and its log is durable.
+            if (@($results | Where-Object { $_.Success -ne $true }).Count -eq 0) {
+                $pending = @($pending | Where-Object { $_.Source -ne $fileSource })
+                saveResumeLog -entries @($otherResume + $pending)
+            }
+
+            $fileCount++
+            $progress = Get-CardBackupProgress `
+                -completedFiles $fileCount `
+                -totalFiles $filePaths.Count `
+                -elapsed $progressTimer.Elapsed `
+                -status "$fileCount of $($filePaths.Count) file(s) processed"
+            Write-Progress -Activity $progressActivity -CurrentOperation $fileSource @progress
         }
     }
-    Write-Progress -Activity "Progress" -Completed
+    finally {
+        $progressTimer.Stop()
+        Write-Progress -Activity $progressActivity -Completed
+    }
     $global:pendingSources = @($global:pendingSources | Where-Object { $_ -ne $inputDir })
     if ($pending.Count -gt 0) {
         $global:pendingSources += $inputDir

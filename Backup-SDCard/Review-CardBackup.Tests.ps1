@@ -49,6 +49,8 @@ function Invoke-ReviewWithProgress([hashtable]$parameters) {
             [string]$CurrentOperation,
             [ValidateRange(-1, 100)]
             [int]$PercentComplete = -1,
+            [ValidateRange(-1, [int]::MaxValue)]
+            [int]$SecondsRemaining = -1,
             [switch]$Completed
         )
 
@@ -57,6 +59,7 @@ function Invoke-ReviewWithProgress([hashtable]$parameters) {
             Status = $Status
             CurrentOperation = $CurrentOperation
             PercentComplete = $PercentComplete
+            SecondsRemaining = $SecondsRemaining
             Completed = [bool]$Completed
         })
     }
@@ -82,13 +85,19 @@ function Assert-ReviewProgress($review) {
 
     Assert-True ($updates.Count -gt 0) "Nonempty reviews must report percentage progress."
     Assert-True ($updates[0].PercentComplete -eq 0) "Progress must start before the first file is reviewed."
+    Assert-True ($updates[0].SecondsRemaining -eq -1) "ETA must be unknown before the first file is reviewed."
     Assert-True ($updates[-1].PercentComplete -eq 100) "Progress must reach 100 after the last file is reviewed."
+    Assert-True ($updates[-1].SecondsRemaining -eq 0) "Completed reviews must report no time remaining."
     Assert-True (
         @($updates.CurrentOperation | Sort-Object -Unique).Count -eq $review.Result.Reviewed
     ) "Progress must identify every reviewed file."
     $previousPercent = 0
     foreach ($update in $updates) {
         Assert-True ($update.PercentComplete -ge $previousPercent) "Review progress must not move backwards."
+        Assert-True ($update.Status -like "* | ETA: *") "ETA must be visible in the progress status."
+        if ($update.PercentComplete -gt 0 -and $update.PercentComplete -lt 100) {
+            Assert-True ($update.SecondsRemaining -gt 0) "Unfinished reviews must estimate time remaining after a file finishes."
+        }
         $previousPercent = $update.PercentComplete
     }
 }

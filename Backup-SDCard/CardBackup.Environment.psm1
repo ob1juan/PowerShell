@@ -82,4 +82,52 @@ function Resolve-CardBackupFolders(
     }
 }
 
-Export-ModuleMember -Function Get-CardBackupPlatform, Get-CardBackupDefaultFolders, Resolve-CardBackupFolders
+function Get-CardBackupProgress {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateRange(0, [int]::MaxValue)]
+        [int]$completedFiles,
+
+        [Parameter(Mandatory)]
+        [ValidateRange(1, [int]::MaxValue)]
+        [int]$totalFiles,
+
+        [Parameter(Mandatory)]
+        [timespan]$elapsed,
+
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$status
+    )
+
+    if ($completedFiles -gt $totalFiles) {
+        throw "Completed file count cannot exceed the total file count."
+    }
+    if ($elapsed -lt [timespan]::Zero) {
+        throw "Elapsed time cannot be negative."
+    }
+
+    $secondsRemaining = -1
+    $estimate = "calculating..."
+    if ($completedFiles -eq $totalFiles) {
+        $secondsRemaining = 0
+    }
+    elseif ($completedFiles -gt 0 -and $elapsed.TotalSeconds -gt 0) {
+        $estimatedSeconds = $elapsed.TotalSeconds / $completedFiles * ($totalFiles - $completedFiles)
+        $secondsRemaining = [int][Math]::Min([double]([int]::MaxValue), [Math]::Ceiling($estimatedSeconds))
+    }
+
+    if ($secondsRemaining -ge 0) {
+        $remaining = [timespan]::FromSeconds($secondsRemaining)
+        $estimate = "{0:00}:{1:00}:{2:00}" -f [Math]::Floor($remaining.TotalHours), $remaining.Minutes, $remaining.Seconds
+    }
+
+    return @{
+        PercentComplete = [int][Math]::Floor(100.0 * $completedFiles / $totalFiles)
+        SecondsRemaining = $secondsRemaining
+        Status = "$status | ETA: $estimate"
+    }
+}
+
+Export-ModuleMember -Function Get-CardBackupPlatform, Get-CardBackupDefaultFolders, Resolve-CardBackupFolders, Get-CardBackupProgress
