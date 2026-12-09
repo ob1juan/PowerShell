@@ -12,6 +12,9 @@
     Missing destinations and checksum conflicts are only reported. The script
     never copies over a Card Backup file or deletes input.
 
+    Displays scanning status, the current file, per-file results, and overall
+    review progress, including when using -WhatIf.
+
 .PARAMETER inputFolder
     Folder containing files to review. Files may also come from a date folder
     inside cardBackupFolder; the standard Card Backup path is used to recover
@@ -205,6 +208,8 @@ function Write-AuditRecord(
     [string]$sourceHash = $null,
     [string]$destinationHash = $null
 ) {
+    Write-Host "$($action): $message"
+
     if ($WhatIfPreference) {
         return
     }
@@ -248,14 +253,8 @@ if (
     New-Item -Path $logParent -ItemType Directory -ErrorAction Stop | Out-Null
 }
 
-$files = @(
-    Get-ChildItem -LiteralPath $resolvedInputFolder -File -Recurse -ErrorAction Stop |
-        Where-Object {
-            -not (Test-SamePath -firstPath $_.FullName -secondPath $resolvedLogPath) -and
-            -not (Test-PathWithin -root $resolvedRecycleFolder -path $_.FullName)
-        }
-)
-
+$progressActivity = "Reviewing Card Backup files"
+$reviewed = 0
 $counts = @{
     AlreadyCorrect = 0
     MovedToRecycle = 0
@@ -265,126 +264,159 @@ $counts = @{
     WouldMoveToRecycle = 0
 }
 
-foreach ($file in $files) {
-    $expectedDestination = $null
-    try {
-        $expectedDestination = Get-ExpectedBackupPath `
-            -file $file `
-            -inputRoot $resolvedInputFolder `
-            -cardRoot $resolvedCardBackupFolder `
-            -resolvedOrionRoot $resolvedOrionFolder `
-            -useOrion:$backupForOrion
+try {
+    Write-Host "Scanning files in '$resolvedInputFolder'..."
+    Write-Progress -Activity $progressActivity -Status "Scanning input files..."
 
-        if (Test-SamePath -firstPath $file.FullName -secondPath $expectedDestination) {
-            $counts.AlreadyCorrect++
-            Write-AuditRecord `
-                -auditPath $resolvedLogPath `
-                -action "AlreadyCorrect" `
-                -success $true `
-                -message "Input file is already in its expected Card Backup location." `
-                -source $file.FullName `
-                -expectedDestination $expectedDestination
-            continue
-        }
-
-        if (-not (Test-Path -LiteralPath $expectedDestination -PathType Leaf)) {
-            $counts.ExpectedMissing++
-            Write-AuditRecord `
-                -auditPath $resolvedLogPath `
-                -action "ExpectedMissing" `
-                -success $false `
-                -message "Expected Card Backup file does not exist; input was left unchanged." `
-                -source $file.FullName `
-                -expectedDestination $expectedDestination
-            continue
-        }
-
-        $sourceHash = (Get-FileHash -LiteralPath $file.FullName -Algorithm MD5 -ErrorAction Stop).Hash
-        $destinationHash = (
-            Get-FileHash -LiteralPath $expectedDestination -Algorithm MD5 -ErrorAction Stop
-        ).Hash
-        if ($sourceHash -ne $destinationHash) {
-            $counts.ChecksumMismatch++
-            Write-AuditRecord `
-                -auditPath $resolvedLogPath `
-                -action "ChecksumMismatch" `
-                -success $false `
-                -message "Expected file has different contents; input was left unchanged." `
-                -source $file.FullName `
-                -expectedDestination $expectedDestination `
-                -sourceHash $sourceHash `
-                -destinationHash $destinationHash
-            continue
-        }
-
-        $recycleDestination = Get-RecyclePath `
-            -file $file `
-            -inputRoot $resolvedInputFolder `
-            -recycleRoot $resolvedRecycleFolder
-
-        if (-not $PSCmdlet.ShouldProcess(
-            $file.FullName,
-            "Move verified duplicate to '$recycleDestination'"
-        )) {
-            $counts.WouldMoveToRecycle++
-            continue
-        }
-
-        Write-AuditRecord `
-            -auditPath $resolvedLogPath `
-            -action "MovePending" `
-            -success $true `
-            -message "Card Backup destination was checksum-verified before moving." `
-            -source $file.FullName `
-            -expectedDestination $expectedDestination `
-            -recycleDestination $recycleDestination `
-            -sourceHash $sourceHash `
-            -destinationHash $destinationHash
-
-        try {
-            $recycleParent = [IO.Path]::GetDirectoryName($recycleDestination)
-            if (-not (Test-Path -LiteralPath $recycleParent -PathType Container)) {
-                New-Item -Path $recycleParent -ItemType Directory -ErrorAction Stop | Out-Null
+    $files = @(
+        Get-ChildItem -LiteralPath $resolvedInputFolder -File -Recurse -ErrorAction Stop |
+            Where-Object {
+                -not (Test-SamePath -firstPath $_.FullName -secondPath $resolvedLogPath) -and
+                -not (Test-PathWithin -root $resolvedRecycleFolder -path $_.FullName)
             }
-            Move-Item -LiteralPath $file.FullName -Destination $recycleDestination -ErrorAction Stop
-        }
-        catch {
-            $counts.Failed++
+    )
+    Write-Host "Found $($files.Count) file(s) to review."
+
+    foreach ($file in $files) {
+        Write-Host "[$($reviewed + 1)/$($files.Count)] Reviewing '$($file.FullName)'"
+        Write-Progress `
+            -Activity $progressActivity `
+            -Status "$reviewed of $($files.Count) file(s) reviewed" `
+            -CurrentOperation $file.FullName `
+            -PercentComplete ([int][Math]::Floor(100 * $reviewed / $files.Count))
+
+        $expectedDestination = $null
+        try {
+            $expectedDestination = Get-ExpectedBackupPath `
+                -file $file `
+                -inputRoot $resolvedInputFolder `
+                -cardRoot $resolvedCardBackupFolder `
+                -resolvedOrionRoot $resolvedOrionFolder `
+                -useOrion:$backupForOrion
+
+            if (Test-SamePath -firstPath $file.FullName -secondPath $expectedDestination) {
+                $counts.AlreadyCorrect++
+                Write-AuditRecord `
+                    -auditPath $resolvedLogPath `
+                    -action "AlreadyCorrect" `
+                    -success $true `
+                    -message "Input file is already in its expected Card Backup location." `
+                    -source $file.FullName `
+                    -expectedDestination $expectedDestination
+                continue
+            }
+
+            if (-not (Test-Path -LiteralPath $expectedDestination -PathType Leaf)) {
+                $counts.ExpectedMissing++
+                Write-AuditRecord `
+                    -auditPath $resolvedLogPath `
+                    -action "ExpectedMissing" `
+                    -success $false `
+                    -message "Expected Card Backup file does not exist; input was left unchanged." `
+                    -source $file.FullName `
+                    -expectedDestination $expectedDestination
+                continue
+            }
+
+            $sourceHash = (Get-FileHash -LiteralPath $file.FullName -Algorithm MD5 -ErrorAction Stop).Hash
+            $destinationHash = (
+                Get-FileHash -LiteralPath $expectedDestination -Algorithm MD5 -ErrorAction Stop
+            ).Hash
+            if ($sourceHash -ne $destinationHash) {
+                $counts.ChecksumMismatch++
+                Write-AuditRecord `
+                    -auditPath $resolvedLogPath `
+                    -action "ChecksumMismatch" `
+                    -success $false `
+                    -message "Expected file has different contents; input was left unchanged." `
+                    -source $file.FullName `
+                    -expectedDestination $expectedDestination `
+                    -sourceHash $sourceHash `
+                    -destinationHash $destinationHash
+                continue
+            }
+
+            $recycleDestination = Get-RecyclePath `
+                -file $file `
+                -inputRoot $resolvedInputFolder `
+                -recycleRoot $resolvedRecycleFolder
+
+            if (-not $PSCmdlet.ShouldProcess(
+                $file.FullName,
+                "Move verified duplicate to '$recycleDestination'"
+            )) {
+                $counts.WouldMoveToRecycle++
+                Write-Host "WouldMoveToRecycle: Verified duplicate would be moved to '$recycleDestination'."
+                continue
+            }
+
             Write-AuditRecord `
                 -auditPath $resolvedLogPath `
-                -action "MoveFailed" `
-                -success $false `
-                -message $_.Exception.Message `
+                -action "MovePending" `
+                -success $true `
+                -message "Card Backup destination was checksum-verified before moving." `
                 -source $file.FullName `
                 -expectedDestination $expectedDestination `
                 -recycleDestination $recycleDestination `
                 -sourceHash $sourceHash `
                 -destinationHash $destinationHash
-            continue
-        }
 
-        $counts.MovedToRecycle++
-        Write-AuditRecord `
-            -auditPath $resolvedLogPath `
-            -action "MovedToRecycle" `
-            -success $true `
-            -message "Verified duplicate moved to the recycle folder." `
-            -source $file.FullName `
-            -expectedDestination $expectedDestination `
-            -recycleDestination $recycleDestination `
-            -sourceHash $sourceHash `
-            -destinationHash $destinationHash
+            try {
+                $recycleParent = [IO.Path]::GetDirectoryName($recycleDestination)
+                if (-not (Test-Path -LiteralPath $recycleParent -PathType Container)) {
+                    New-Item -Path $recycleParent -ItemType Directory -ErrorAction Stop | Out-Null
+                }
+                Move-Item -LiteralPath $file.FullName -Destination $recycleDestination -ErrorAction Stop
+            }
+            catch {
+                $counts.Failed++
+                Write-AuditRecord `
+                    -auditPath $resolvedLogPath `
+                    -action "MoveFailed" `
+                    -success $false `
+                    -message $_.Exception.Message `
+                    -source $file.FullName `
+                    -expectedDestination $expectedDestination `
+                    -recycleDestination $recycleDestination `
+                    -sourceHash $sourceHash `
+                    -destinationHash $destinationHash
+                continue
+            }
+
+            $counts.MovedToRecycle++
+            Write-AuditRecord `
+                -auditPath $resolvedLogPath `
+                -action "MovedToRecycle" `
+                -success $true `
+                -message "Verified duplicate moved to the recycle folder." `
+                -source $file.FullName `
+                -expectedDestination $expectedDestination `
+                -recycleDestination $recycleDestination `
+                -sourceHash $sourceHash `
+                -destinationHash $destinationHash
+        }
+        catch {
+            $counts.Failed++
+            Write-AuditRecord `
+                -auditPath $resolvedLogPath `
+                -action "ReviewFailed" `
+                -success $false `
+                -message $_.Exception.Message `
+                -source $file.FullName `
+                -expectedDestination $expectedDestination
+        }
+        finally {
+            $reviewed++
+            Write-Progress `
+                -Activity $progressActivity `
+                -Status "$reviewed of $($files.Count) file(s) reviewed" `
+                -CurrentOperation $file.FullName `
+                -PercentComplete ([int][Math]::Floor(100 * $reviewed / $files.Count))
+        }
     }
-    catch {
-        $counts.Failed++
-        Write-AuditRecord `
-            -auditPath $resolvedLogPath `
-            -action "ReviewFailed" `
-            -success $false `
-            -message $_.Exception.Message `
-            -source $file.FullName `
-            -expectedDestination $expectedDestination
-    }
+}
+finally {
+    Write-Progress -Activity $progressActivity -Completed
 }
 
 $summaryMessage = (

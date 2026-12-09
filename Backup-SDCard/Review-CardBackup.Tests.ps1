@@ -39,6 +39,60 @@ function Join-PathParts([string]$root, [string[]]$parts) {
     return $path
 }
 
+function Invoke-ReviewWithProgress([hashtable]$parameters) {
+    $progressRecords = [Collections.Generic.List[object]]::new()
+    function Write-Progress {
+        [CmdletBinding()]
+        param(
+            [string]$Activity,
+            [string]$Status,
+            [string]$CurrentOperation,
+            [ValidateRange(-1, 100)]
+            [int]$PercentComplete = -1,
+            [switch]$Completed
+        )
+
+        $progressRecords.Add([pscustomobject]@{
+            Activity = $Activity
+            Status = $Status
+            CurrentOperation = $CurrentOperation
+            PercentComplete = $PercentComplete
+            Completed = [bool]$Completed
+        })
+    }
+
+    $messages = @()
+    $result = & $scriptPath @parameters -InformationVariable messages
+    return [pscustomobject]@{
+        Result = $result
+        Progress = $progressRecords.ToArray()
+        Messages = @($messages | ForEach-Object { $_.MessageData.ToString() })
+    }
+}
+
+function Assert-ReviewProgress($review) {
+    Assert-True (@($review.Result).Count -eq 1) "Status must not add objects to the success output."
+    Assert-True ($review.Progress.Count -gt 0) "Reviews must report progress."
+    Assert-True ($review.Progress[-1].Completed) "Reviews must clear the progress bar."
+    $updates = @($review.Progress | Where-Object { -not $_.Completed -and $_.PercentComplete -ge 0 })
+    if ($review.Result.Reviewed -eq 0) {
+        Assert-True ($updates.Count -eq 0) "Empty reviews must not calculate per-file percentages."
+        return
+    }
+
+    Assert-True ($updates.Count -gt 0) "Nonempty reviews must report percentage progress."
+    Assert-True ($updates[0].PercentComplete -eq 0) "Progress must start before the first file is reviewed."
+    Assert-True ($updates[-1].PercentComplete -eq 100) "Progress must reach 100 after the last file is reviewed."
+    Assert-True (
+        @($updates.CurrentOperation | Sort-Object -Unique).Count -eq $review.Result.Reviewed
+    ) "Progress must identify every reviewed file."
+    $previousPercent = 0
+    foreach ($update in $updates) {
+        Assert-True ($update.PercentComplete -ge $previousPercent) "Review progress must not move backwards."
+        $previousPercent = $update.PercentComplete
+    }
+}
+
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ("Review-CardBackup-tests-" + [guid]::NewGuid())
 $inputFolder = Join-Path $testRoot "input"
 $cardBackupFolder = Join-Path $testRoot "Card Backup"
@@ -72,10 +126,23 @@ try {
     New-File -path $profile -content "profile" -modified ([datetime]"2026-10-25T13:00:00")
     Copy-File -source $profile -destination $expectedProfile
 
-    $result = & $scriptPath `
-        -inputFolder $inputFolder `
-        -cardBackupFolder $cardBackupFolder `
-        -logPath $logPath
+    $review = Invoke-ReviewWithProgress -parameters @{
+        inputFolder = $inputFolder
+        cardBackupFolder = $cardBackupFolder
+        logPath = $logPath
+    }
+    $result = $review.Result
+    Assert-ReviewProgress -review $review
+    foreach ($source in @($sourcePhoto, $missingPhoto, $conflictPhoto, $profile)) {
+        Assert-True (
+            ($review.Messages -join "`n").Contains($source)
+        ) "Live status must identify each source file."
+    }
+    foreach ($action in @("MovedToRecycle", "ExpectedMissing", "ChecksumMismatch")) {
+        Assert-True (
+            @($review.Messages | Where-Object { $_ -like "$($action):*" }).Count -gt 0
+        ) "Live status must report the $action outcome."
+    }
 
     $recycledPhoto = Join-PathParts -root $inputFolder -parts @(
         "to-be-recycled", "DCIM", "capture.jpg"
@@ -157,17 +224,45 @@ try {
     New-File -path $whatIfSource -content "dry run" -modified ([datetime]"2026-10-25T16:00:00")
     Copy-File -source $whatIfSource -destination $whatIfDestination
     $whatIfLog = Join-PathParts -root $testRoot -parts @("what-if-logs", "review.csv")
-    $whatIfResult = & $scriptPath `
-        -inputFolder $whatIfRoot `
-        -cardBackupFolder $cardBackupFolder `
-        -logPath $whatIfLog `
-        -WhatIf
+    $whatIfReview = Invoke-ReviewWithProgress -parameters @{
+        inputFolder = $whatIfRoot
+        cardBackupFolder = $cardBackupFolder
+        logPath = $whatIfLog
+        WhatIf = $true
+    }
+    $whatIfResult = $whatIfReview.Result
+    Assert-ReviewProgress -review $whatIfReview
+    Assert-True (
+        @($whatIfReview.Messages | Where-Object { $_ -like "WouldMoveToRecycle:*" }).Count -eq 1
+    ) "WhatIf must show the planned outcome without writing an audit log."
     Assert-True (Test-Path -LiteralPath $whatIfSource) "WhatIf must not move the input file."
     Assert-True (-not (Test-Path -LiteralPath $whatIfLog)) "WhatIf must not create an audit log."
     Assert-True (
         -not (Test-Path -LiteralPath ([IO.Path]::GetDirectoryName($whatIfLog)))
     ) "WhatIf must not create the audit log directory."
     Assert-True ($whatIfResult.WouldMove -eq 1) "WhatIf must report the planned move."
+
+    $failedInputRoot = Join-Path $testRoot "failed-input"
+    $failedSource = Join-PathParts -root $failedInputRoot -parts @("DCIM", "failed.jpg")
+    $failedDestination = Join-PathParts -root $cardBackupFolder -parts @(
+        "2026", "2026-10-25", "DCIM", "jpg", "failed.jpg"
+    )
+    New-File -path $failedSource -content "unreadable checksum" -modified ([datetime]"2026-10-25")
+    Copy-File -source $failedSource -destination $failedDestination
+    $failedReview = & {
+        function Get-FileHash { throw "Simulated checksum failure." }
+        Invoke-ReviewWithProgress -parameters @{
+            inputFolder = $failedInputRoot
+            cardBackupFolder = $cardBackupFolder
+            logPath = (Join-Path $testRoot "failed-review.csv")
+        }
+    }
+    Assert-ReviewProgress -review $failedReview
+    Assert-True ($failedReview.Result.Failed -eq 1) "Failed reviews must still advance progress."
+    Assert-True (Test-Path -LiteralPath $failedSource) "Failed reviews must leave input unchanged."
+    Assert-True (
+        @($failedReview.Messages | Where-Object { $_ -like "ReviewFailed:*Simulated checksum failure.*" }).Count -eq 1
+    ) "Live status must report review failures."
 
     $records = @(Import-Csv -LiteralPath $logPath)
     Assert-True (
@@ -201,7 +296,9 @@ try {
         Assert-True ($defaultResult.CardBackupFolder -eq $cardBackupFolder) "Omitting cardBackupFolder must use the shared platform default."
         Assert-True ($defaultResult.Moved -eq 1) "Default-folder review must still checksum-verify and recycle duplicates."
         Assert-True (Test-Path -LiteralPath $defaultResult.LogPath) "Omitting logPath must retain the input-folder audit log."
-        $rerun = & $scriptPath -inputFolder $defaultInputRoot
+        $emptyReview = Invoke-ReviewWithProgress -parameters @{ inputFolder = $defaultInputRoot }
+        $rerun = $emptyReview.Result
+        Assert-ReviewProgress -review $emptyReview
         Assert-True ($rerun.Reviewed -eq 0) "Reruns must exclude the default audit log and recycled files."
     }
     finally {
