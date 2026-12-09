@@ -84,53 +84,15 @@ param (
     [switch]
     $backupForLeicaM
 )
+Import-Module -Name (Join-Path $PSScriptRoot "CardBackup.Environment.psm1") -ErrorAction Stop
+Import-Module -Name (Join-Path $PSScriptRoot "CardBackup.Paths.psm1") -ErrorAction Stop
+
 $date = Get-Date
-$global:OS
-$global:separator
-$global:photosInProgressDir
-$photosInProgressBackupFolderName = "Temp Card Backup"
-
-if ($IsMacOS){
-    #Write-Host "MacOS"
-    $global:OS = "MacOS"
-    $global:separator = "/"
-    if ($null -eq $outputDir -or $outputDir -eq ""){
-        $outputDir = "/Volumes/MediaFiles/Card Backup"
-    } 
-    if ($null -eq $photosInProgressVolumePath -or $photosInProgressVolumePath -eq ""){
-        $photosInProgressVolumePath = "/Volumes/Photos-InProgress/Photo Library/In Progress/Temp Card Backup"
-    }
-}elseif ($IsWindows){
-    #Write-Host "Windows"
-    $global:OS = "Windows"
-    $global:separator = "\"
-    if ($null -eq $outputDir -or $outputDir -eq ""){
-        $outputDir = "S:\Card Backup"
-    }
-    if ($null -eq $photosInProgressVolumePath -or $photosInProgressVolumePath -eq ""){
-        $photosInProgressVolumePath = "e:\Photos-InProgress\Photo Library\In Progress\"
-    }
-}elseif ($IsLinux){
-    #Write-Host "Linux"
-    $global:OS = "Linux"
-    $global:separator = "/"
-    if ($null -eq $outputDir -or $outputDir -eq ""){
-        $outputDir = "/mnt/MediaFiles/Card Backup"
-    }
-    if ($null -eq $photosInProgressVolumePath -or $photosInProgressVolumePath -eq ""){
-        $photosInProgressVolumePath = "/mnt/Photos-InProgress"
-    }
-}else{
-    Write-Host "What is this running on?"
-}
-
-# Sanitize path parameters — strip surrounding shell-quote characters that may
-# have been included literally when the script is invoked from a shell or
-# another script (e.g. "'/Volumes/...'" passed inside double quotes).
-$outputDir               = $outputDir.Trim([char[]]@("'", '"'))
-if ($photosInProgressVolumePath) {
-    $photosInProgressVolumePath = $photosInProgressVolumePath.Trim([char[]]@("'", '"'))
-}
+$folders = Resolve-CardBackupFolders -outputDir $outputDir -photosInProgressVolumePath $photosInProgressVolumePath -orionBackupPath $orionBackupPath
+$global:OS = $folders.OS
+$global:separator = $folders.Separator
+$outputDir = $folders.OutputDir
+$photosInProgressVolumePath = $folders.PhotosInProgressVolumePath
 
 # Validate that $outputDir is an absolute path to prevent accidental writes
 # relative to the current working directory.
@@ -147,110 +109,18 @@ if ($copyToPhotosInProgress){
         throw "-photosInProgressVolumePath '$photosInProgressVolumePath' is not an absolute path."
     }
 
-    $photosInProgressVolumePath = $photosInProgressVolumePath.TrimEnd([char[]]@( '\', '/' ))
-    if ($photosInProgressVolumePath -match "(?i)(^|[\\/])Temp Card Backup$"){
-        $global:photosInProgressDir = $photosInProgressVolumePath
-    }else{
-        $global:photosInProgressDir = $photosInProgressVolumePath + $global:separator + $photosInProgressBackupFolderName
-    }
+    $global:photosInProgressDir = $folders.PhotosInProgressDir
 }
 
 $global:orionBackupDir
 if ($backupForOrion){
-    if ($orionBackupPath){
-        $orionBackupPath = $orionBackupPath.Trim([char[]]@("'", '"'))
-        if (-not [System.IO.Path]::IsPathRooted($orionBackupPath)) {
-            throw "-orionBackupPath '$orionBackupPath' is not an absolute path."
-        }
-        $global:orionBackupDir = $orionBackupPath.TrimEnd([char[]]@( '\', '/' ))
-    }else{
-        $global:orionBackupDir = $outputDir.TrimEnd([char[]]@( '\', '/' ))
+    if (-not [System.IO.Path]::IsPathRooted($folders.OrionBackupDir)) {
+        throw "-orionBackupPath '$($folders.OrionBackupDir)' is not an absolute path."
     }
+    $global:orionBackupDir = $folders.OrionBackupDir
 }
 
 $global:dngConverter
-$global:rawExts = @(
-    ".cr2",
-    ".cr3",
-    ".arw",
-    ".raf",
-    ".raw",
-    ".rwl",
-    ".dng",
-    ".nef",
-    ".nrw",
-    ".orf",
-    ".rw2",
-    ".pef",
-    ".srw",
-    ".srf",
-    ".sr2",
-    ".kdc",
-    ".dcr",
-    ".mrw",
-    ".erf",
-    ".3fr"
-)
-$global:videoExts = @(
-    ".mov",
-    ".mp4",
-    ".wmv",
-    ".m4v",
-    ".lrv",
-    ".avi",
-    ".mts",
-    ".m2ts",
-    ".mpg",
-    ".mpeg",
-    ".3gp",
-    ".3g2",
-    ".mkv",
-    ".flv",
-    ".webm",
-    ".vob",
-    ".ogv",
-    ".ogg",
-    ".qt",
-    ".asf",
-    ".insv",
-    ".insp"
-)
-$global:tifExts =@(
-    ".tif",
-    ".tiff",
-    ".psd",
-    ".psb"
-)
-$global:jpgExts =@(
-    ".jpg",
-    ".jpeg",
-    ".jpe",
-    ".jif",
-    ".jfif",
-    ".jfi"
-)
-$global:heifExts =@(
-    ".hif",
-    ".heif",
-    ".heic"
-)
-$global:audioExts = @(
-    ".mp3",
-    ".wav",
-    ".aac"
-)
-
-$global:cameraProfiles =@(
-    @{
-        "brand" = "Sony" 
-        "ext" = ".dat"
-    },
-    @{
-        "brand" = "Leica"
-        "ext" = ".lcs"
-    }
-)
-
 $global:resumeLogPath = "~/Backup-SDCard-Resume.log"
 $global:backupLog = @()
 $global:backupLogPath = "~/Backup-SDCard-Log.log"
@@ -329,12 +199,6 @@ function getMirroredFilePath($filePath, $sourceRoot, $destinationRoot) {
     $relativeFilePath = $filePath.Substring($trimmedSourceRoot.Length).TrimStart([char[]]@( '\', '/' ))
 
     return $trimmedDestinationRoot + $global:separator + $relativeFilePath
-}
-
-function getBackupPath([string]$path) {
-    return [IO.Path]::TrimEndingDirectorySeparator(
-        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
-    )
 }
 
 function saveResumeLog($entries) {
@@ -445,38 +309,13 @@ function copyVerifiedFile($file, $filePath, $sourceHash, $targetName) {
 }
 
 function copyFileOfType($inputDir, $file, $type, $parent) {
-    $sourceDate = getSourceFileDate $file
-    $year = $sourceDate.Year
-    $day = $sourceDate.ToString("dd")
-    $month = $sourceDate.ToString("MM")
     $fileName = $file.Name
-
-    # Build up a path to where the file should be copied to (e.g. 1_2_Jan) use numbers for ordering and inc month name to make reading easier.
-    if (($null -eq $parent) -or ($type -eq "other")){
-        $parent = "other"
-        $type = "unknown"
+    $profileDirectory = ""
+    if ($type -eq "profile") {
+        $profileDirectory = [IO.Path]::GetDirectoryName([IO.Path]::GetRelativePath($inputDir, $file.FullName))
     }
-
-    $folderName = $outputDir + $global:separator + $year + $global:separator + $year + "-" + $month + "-" + $day + $global:separator + $parent + $global:separator `
-         + $type + $global:separator
-	
-    if ($type -eq "profile"){
-        $cameraProfile = $global:cameraProfiles | Where-Object {$_.ext -eq [IO.Path]::GetExtension($fileName)}
-        $cameraBrand = $cameraProfile.brand
-
-        $relativeFilePath = [IO.Path]::GetRelativePath($inputDir, $file.FullName)
-        $profilePath = [IO.Path]::GetDirectoryName($relativeFilePath)
-        $folderName = $outputDir + $global:separator + "Profiles" + $global:separator + $cameraBrand +  $global:separator + $year + $global:separator + $year + "-" + $month + "-" + $day
-        if (-not [string]::IsNullOrEmpty($profilePath)) {
-            $folderName += $global:separator + $profilePath
-        }
-        $folderName += $global:separator
-    }
-
-    # build up the full path inc filename
-    $filePath = $folderName + $fileName
-    #Write-host -ForegroundColor DarkCyan $parent
-    #Write-Host -ForegroundColor Cyan $filePath
+    $filePath = Get-CardBackupFilePath -file $file -backupRoot $outputDir -parent $parent -profileDirectory $profileDirectory
+    $folderName = [IO.Path]::GetDirectoryName($filePath) + $global:separator
 
     # If it's not already copied, copy it
     $sourceHash = (Get-FileHash -LiteralPath $file.FullName -Algorithm md5 -ErrorAction Stop).Hash
@@ -553,12 +392,8 @@ function getOrionIndex {
 # used instead of silently overwriting unrelated content.
 function copyFileToOrion($inputDir, $file, $parent) {
     $fileName = $file.Name
-    $sourceDate = getSourceFileDate $file
-    $year = $sourceDate.Year
-    $month = $sourceDate.ToString("MM")
-    $day = $sourceDate.ToString("dd")
-
-    $orionFolder = $global:orionBackupDir + $global:separator + $year + $global:separator + $year + "-" + $month + "-" + $day + $global:separator + "Orion"
+    $filePath = Get-CardBackupFilePath -file $file -backupRoot $global:orionBackupDir -useOrion
+    $orionFolder = [IO.Path]::GetDirectoryName($filePath)
 
     if (-not (ensureDirectory -folderPath $orionFolder)) {
         $logObj = New-Object psobject
@@ -577,7 +412,6 @@ function copyFileToOrion($inputDir, $file, $parent) {
 
     $sourceHash = (Get-FileHash -LiteralPath $file.FullName -Algorithm md5 -ErrorAction Stop).Hash
     $fileSize = (Get-Item $file).Length
-    $filePath = $orionFolder + $global:separator + $fileName
 
     # Skip if an identical file (same size and hash) already exists anywhere in the Orion folders
     $index = getOrionIndex
@@ -755,10 +589,10 @@ function importFromLeicaM {
 }
 
 function backupSource($inputDir){
-    $inputDir = getBackupPath $inputDir
-    $outputRoot = getBackupPath $outputDir
-    $mirrorRoot = if ($copyToPhotosInProgress) { getBackupPath $global:photosInProgressDir } else { "" }
-    $orionRoot = if ($backupForOrion) { getBackupPath $global:orionBackupDir } else { "" }
+    $inputDir = Resolve-CardBackupPath $inputDir
+    $outputRoot = Resolve-CardBackupPath $outputDir
+    $mirrorRoot = if ($copyToPhotosInProgress) { Resolve-CardBackupPath $global:photosInProgressDir } else { "" }
+    $orionRoot = if ($backupForOrion) { Resolve-CardBackupPath $global:orionBackupDir } else { "" }
     $resumeEntries = @()
     if (Test-Path -LiteralPath $global:resumeLogPath) {
         $resumeEntries = @(Import-Csv -LiteralPath $global:resumeLogPath -ErrorAction Stop | ForEach-Object {
@@ -767,7 +601,7 @@ function backupSource($inputDir){
                 throw "Invalid resume log '$global:resumeLogPath': each entry needs Source and inputDir."
             }
             [pscustomobject]@{
-                inputDir = getBackupPath $_.inputDir
+                inputDir = Resolve-CardBackupPath $_.inputDir
                 Source = $source
                 OutputDir = $_.OutputDir
                 PhotosInProgressRoot = $_.PhotosInProgressRoot
@@ -834,38 +668,18 @@ function backupSource($inputDir){
             $fileCount++
             $fileName = $f.Name
             $parent = $f.Directory.BaseName
-            $fileExt = [IO.Path]::GetExtension($fileName)
+            $category = Get-CardBackupFileCategory -file $f
             $perct = ($fileCount / $filePaths.Count) * 100
             Write-Progress -Activity "Progress" -Status "Copying" -PercentComplete $perct
 
-            if ($global:jpgExts -contains $fileExt) {
-                if ($backupForOrion) {
-                    copyFileToOrion -inputDir $inputDir -file $f -parent $parent
-                }else{
-                    copyFileOfType -inputDir $inputDir -file $f -type "jpg" -parent $parent
-                }
-            }
-            elseif ($global:tifExts -contains $fileExt) {
-                copyFileOfType -inputDir $inputDir -file $f -type "tif" -parent $parent
-            }
-            elseif ($global:heifExts -contains $fileExt) {
-                copyFileOfType -inputDir $inputDir -file $f -type "heif" -parent $parent
-            }
-            elseif ($global:rawExts -contains $fileExt) {
-                copyFileOfType -inputDir $inputDir -file $f -type "raw" -parent $parent
-                $rawFileCount++
-            }
-            elseif ($global:videoExts -contains $fileExt) {
-                copyFileOfType -inputDir $inputDir -file $f -type "video" -parent $parent
-            }
-            elseif ($global:cameraProfiles.ext -contains $fileExt) {
-                copyFileOfType -inputDir $inputDir -file $f -type "profile" -parent $parent
-            }
-            elseif ($global:audioExts -contains $fileExt) {
-                copyFileOfType -inputDir $inputDir -file $f -type "audio" -parent $parent
+            if ($backupForOrion -and $category.Type -eq "jpg") {
+                copyFileToOrion -inputDir $inputDir -file $f -parent $parent
             }
             else {
-                copyFileOfType -inputDir $inputDir -file $f -type "other" -parent $parent
+                copyFileOfType -inputDir $inputDir -file $f -type $category.Type -parent $parent
+                if ($category.Type -eq "raw") {
+                    $rawFileCount++
+                }
             }
         }
         catch {
@@ -931,7 +745,7 @@ if ($inputDirs.Count -eq 0) {
     throw "No input source specified. Provide at least one -inputDirs path or use -backupForLeicaM."
 }
 
-$inputDirs = @($inputDirs | ForEach-Object { getBackupPath $_ })
+$inputDirs = @($inputDirs | ForEach-Object { Resolve-CardBackupPath $_ })
 foreach ($inputDir in $inputDirs){
     write-host "Backing up $inputDir to $outputDir"
     if ($copyToPhotosInProgress){

@@ -1,1 +1,48 @@
 # PowerShell
+
+## Card Backup
+
+[Backup-SDCard.ps1](Backup-SDCard/Backup-SDCard.ps1) copies source files into
+dated, extension-based folders and verifies copies with MD5 checksums.
+[Review-CardBackup.ps1](Backup-SDCard/Review-CardBackup.ps1) checks the same
+destinations and moves verified input duplicates into `to-be-recycled`.
+Missing or mismatched backups are left unchanged; use `-WhatIf` to preview a review.
+
+Both scripts import these sibling modules using `$PSScriptRoot`, so keep the
+modules beside the scripts when copying them elsewhere:
+
+- [CardBackup.Environment.psm1](Backup-SDCard/CardBackup.Environment.psm1):
+  OS discovery, default folders, literal shell-quote trimming, the
+  `Temp Card Backup` mirror folder, and the Orion root fallback.
+- [CardBackup.Paths.psm1](Backup-SDCard/CardBackup.Paths.psm1):
+  path normalization, media/profile classification, and the shared
+  LastWriteTime-based destination layout, including Orion folders.
+
+`-outputDir` for backup and `-cardBackupFolder` for review are optional and use
+the same platform default:
+
+| Platform | Card Backup | Photos-InProgress mirror |
+| --- | --- | --- |
+| macOS | `/Volumes/MediaFiles/Card Backup` | `/Volumes/Photos-InProgress/Photo Library/In Progress/Temp Card Backup` |
+| Windows | `S:\Card Backup` | `e:\Photos-InProgress\Photo Library\In Progress\Temp Card Backup` |
+| Linux | `/mnt/MediaFiles/Card Backup` | `/mnt/Photos-InProgress/Temp Card Backup` |
+
+Explicit folder arguments override these defaults. The mirror is used only
+with `-copyToPhotosInProgress`; `Temp Card Backup` is appended unless already
+present. Orion uses the primary Card Backup root unless `-orionBackupPath`
+is supplied. Existing backup/resume logs and review audit schemas are unchanged.
+
+```powershell
+.\Backup-SDCard\Backup-SDCard.ps1 -inputDirs 'D:\DCIM' -outputDir 'S:\Card Backup'
+.\Backup-SDCard\Review-CardBackup.ps1 -inputFolder 'D:\DCIM' -WhatIf
+.\Backup-SDCard\Review-CardBackup.ps1 -inputFolder 'D:\DCIM' -cardBackupFolder 'S:\Card Backup'
+```
+
+Run the standalone regression suites with PowerShell 7:
+
+```powershell
+.\Backup-SDCard\Backup-SDCard.Tests.ps1
+.\Backup-SDCard\Review-CardBackup.Tests.ps1
+```
+
+The tests use temporary fixtures and isolated logs, not the default backup volumes.

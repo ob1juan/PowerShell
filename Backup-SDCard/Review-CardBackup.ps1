@@ -18,7 +18,8 @@
     the original parent folder in that case.
 
 .PARAMETER cardBackupFolder
-    Root of the Card Backup folder structure.
+    Root of the Card Backup folder structure. Defaults to the same
+    platform-specific path as Backup-SDCard.ps1 when omitted.
 
 .PARAMETER logPath
     CSV audit log path. Defaults to Review-CardBackup-Log.csv in inputFolder.
@@ -42,7 +43,7 @@ param (
     [string]
     $inputFolder,
 
-    [Parameter(Mandatory = $true, Position = 1)]
+    [Parameter(Position = 1)]
     [ValidateNotNullOrEmpty()]
     [Alias("CardBackup", "cardBackupPath")]
     [string]
@@ -60,24 +61,11 @@ param (
 
 $ErrorActionPreference = "Stop"
 
-$rawExts = @(
-    ".cr2", ".cr3", ".arw", ".raf", ".raw", ".rwl", ".dng", ".nef", ".nrw",
-    ".orf", ".rw2", ".pef", ".srw", ".srf", ".sr2", ".kdc", ".dcr", ".mrw",
-    ".erf", ".3fr"
-)
-$videoExts = @(
-    ".mov", ".mp4", ".wmv", ".m4v", ".lrv", ".avi", ".mts", ".m2ts", ".mpg",
-    ".mpeg", ".3gp", ".3g2", ".mkv", ".flv", ".webm", ".vob", ".ogv", ".ogg",
-    ".qt", ".asf", ".insv", ".insp"
-)
-$tifExts = @(".tif", ".tiff", ".psd", ".psb")
-$jpgExts = @(".jpg", ".jpeg", ".jpe", ".jif", ".jfif", ".jfi")
-$heifExts = @(".hif", ".heif", ".heic")
-$audioExts = @(".mp3", ".wav", ".aac")
-$cameraProfiles = @(
-    @{ Brand = "Sony"; Extension = ".dat" },
-    @{ Brand = "Leica"; Extension = ".lcs" }
-)
+Import-Module -Name (Join-Path $PSScriptRoot "CardBackup.Environment.psm1") -ErrorAction Stop
+Import-Module -Name (Join-Path $PSScriptRoot "CardBackup.Paths.psm1") -ErrorAction Stop
+
+$folders = Resolve-CardBackupFolders -outputDir $cardBackupFolder -orionBackupPath $orionBackupPath
+$cardBackupFolder = $folders.OutputDir
 
 function Resolve-ExistingDirectory([string]$path, [string]$parameterName) {
     $item = Get-Item -LiteralPath $path -ErrorAction Stop
@@ -86,12 +74,6 @@ function Resolve-ExistingDirectory([string]$path, [string]$parameterName) {
     }
 
     return [IO.Path]::TrimEndingDirectorySeparator($item.FullName)
-}
-
-function Resolve-UnresolvedPath([string]$path) {
-    return [IO.Path]::GetFullPath(
-        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
-    )
 }
 
 function Test-PathWithin([string]$root, [string]$path) {
@@ -113,34 +95,6 @@ function Test-SamePath([string]$firstPath, [string]$secondPath) {
         [IO.Path]::GetFullPath($secondPath),
         $comparison
     )
-}
-
-function Get-FileCategory([IO.FileInfo]$file) {
-    $extension = $file.Extension
-    if ($jpgExts -contains $extension) {
-        return [pscustomobject]@{ Type = "jpg"; TypeFolder = "jpg"; Brand = $null }
-    }
-    if ($tifExts -contains $extension) {
-        return [pscustomobject]@{ Type = "tif"; TypeFolder = "tif"; Brand = $null }
-    }
-    if ($heifExts -contains $extension) {
-        return [pscustomobject]@{ Type = "heif"; TypeFolder = "heif"; Brand = $null }
-    }
-    if ($rawExts -contains $extension) {
-        return [pscustomobject]@{ Type = "raw"; TypeFolder = "raw"; Brand = $null }
-    }
-    if ($videoExts -contains $extension) {
-        return [pscustomobject]@{ Type = "video"; TypeFolder = "video"; Brand = $null }
-    }
-    $profile = $cameraProfiles | Where-Object { $_.Extension -eq $extension } | Select-Object -First 1
-    if ($profile) {
-        return [pscustomobject]@{ Type = "profile"; TypeFolder = $null; Brand = $profile.Brand }
-    }
-    if ($audioExts -contains $extension) {
-        return [pscustomobject]@{ Type = "audio"; TypeFolder = "audio"; Brand = $null }
-    }
-
-    return [pscustomobject]@{ Type = "unknown"; TypeFolder = "unknown"; Brand = $null }
 }
 
 function Split-RelativePath([string]$path) {
@@ -206,36 +160,15 @@ function Get-ExpectedBackupPath(
     [string]$resolvedOrionRoot,
     [switch]$useOrion
 ) {
-    $category = Get-FileCategory -file $file
+    $category = Get-CardBackupFileCategory -file $file
     $context = Get-SourceContext -file $file -inputRoot $inputRoot -cardRoot $cardRoot -category $category
-    $fileDate = $file.LastWriteTime
-    $year = $fileDate.Year.ToString()
-    $dateFolder = $fileDate.ToString("yyyy-MM-dd")
-
-    if ($useOrion -and $category.Type -eq "jpg") {
-        $folder = Join-Path $resolvedOrionRoot $year
-        $folder = Join-Path $folder $dateFolder
-        $folder = Join-Path $folder "Orion"
-        return Join-Path $folder $file.Name
-    }
-
-    if ($category.Type -eq "profile") {
-        $folder = Join-Path $cardRoot "Profiles"
-        $folder = Join-Path $folder $category.Brand
-        $folder = Join-Path $folder $year
-        $folder = Join-Path $folder $dateFolder
-        if (-not [string]::IsNullOrWhiteSpace($context.ProfileDirectory)) {
-            $folder = Join-Path $folder $context.ProfileDirectory
-        }
-
-        return Join-Path $folder $file.Name
-    }
-
-    $folder = Join-Path $cardRoot $year
-    $folder = Join-Path $folder $dateFolder
-    $folder = Join-Path $folder $context.Parent
-    $folder = Join-Path $folder $category.TypeFolder
-    return Join-Path $folder $file.Name
+    return Get-CardBackupFilePath `
+        -file $file `
+        -backupRoot $cardRoot `
+        -parent $context.Parent `
+        -profileDirectory $context.ProfileDirectory `
+        -orionRoot $resolvedOrionRoot `
+        -useOrion:$useOrion
 }
 
 function Get-RecyclePath(
@@ -300,13 +233,9 @@ function Write-AuditRecord(
 $resolvedInputFolder = Resolve-ExistingDirectory -path $inputFolder -parameterName "inputFolder"
 $resolvedCardBackupFolder = Resolve-ExistingDirectory -path $cardBackupFolder -parameterName "cardBackupFolder"
 $resolvedRecycleFolder = Join-Path $resolvedInputFolder "to-be-recycled"
-$resolvedOrionFolder = if ($orionBackupPath) {
-    Resolve-UnresolvedPath -path $orionBackupPath
-} else {
-    $resolvedCardBackupFolder
-}
+$resolvedOrionFolder = Resolve-CardBackupPath -path $folders.OrionBackupDir
 $resolvedLogPath = if ($logPath) {
-    Resolve-UnresolvedPath -path $logPath
+    Resolve-CardBackupPath -path $logPath
 } else {
     Join-Path $resolvedInputFolder "Review-CardBackup-Log.csv"
 }

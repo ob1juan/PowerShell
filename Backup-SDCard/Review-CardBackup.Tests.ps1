@@ -4,6 +4,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$scriptPath = (Resolve-Path -LiteralPath $scriptPath).Path
+$environmentModulePath = Join-Path (Split-Path -Parent $scriptPath) "CardBackup.Environment.psm1"
+$environmentModule = Import-Module -Name $environmentModulePath -PassThru -ErrorAction Stop
 
 function Assert-True([bool]$condition, [string]$message) {
     if (-not $condition) {
@@ -176,6 +179,38 @@ try {
     Assert-True (
         @($records | Where-Object { $_.Action -eq "ChecksumMismatch" }).Count -eq 1
     ) "Each checksum mismatch must be logged."
+
+    $defaultInputRoot = Join-Path $testRoot "default-input"
+    $defaultSource = Join-PathParts -root $defaultInputRoot -parts @("DCIM", "default.jpg")
+    $defaultDestination = Join-PathParts -root $cardBackupFolder -parts @(
+        "2026", "2026-10-25", "DCIM", "jpg", "default.jpg"
+    )
+    New-File -path $defaultSource -content "default folder" -modified ([datetime]"2026-10-25")
+    Copy-File -source $defaultSource -destination $defaultDestination
+    $testDefaults = (Get-CardBackupDefaultFolders).PSObject.Copy()
+    $testDefaults.OutputDir = $cardBackupFolder
+    $originalDefaults = & $environmentModule { ${function:Get-CardBackupDefaultFolders} }
+    try {
+        # Substitute only the default root so this test never uses a real backup volume.
+        & $environmentModule {
+            param($defaults)
+            $script:testDefaultFolders = $defaults
+            function script:Get-CardBackupDefaultFolders { return $script:testDefaultFolders }
+        } $testDefaults
+        $defaultResult = & $scriptPath -inputFolder $defaultInputRoot
+        Assert-True ($defaultResult.CardBackupFolder -eq $cardBackupFolder) "Omitting cardBackupFolder must use the shared platform default."
+        Assert-True ($defaultResult.Moved -eq 1) "Default-folder review must still checksum-verify and recycle duplicates."
+        Assert-True (Test-Path -LiteralPath $defaultResult.LogPath) "Omitting logPath must retain the input-folder audit log."
+        $rerun = & $scriptPath -inputFolder $defaultInputRoot
+        Assert-True ($rerun.Reviewed -eq 0) "Reruns must exclude the default audit log and recycled files."
+    }
+    finally {
+        & $environmentModule {
+            param($definition)
+            ${function:script:Get-CardBackupDefaultFolders} = $definition
+            Remove-Variable -Name testDefaultFolders -Scope Script
+        } $originalDefaults
+    }
     Write-Host "Review-CardBackup regression tests passed."
 }
 finally {

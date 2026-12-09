@@ -13,6 +13,12 @@ if ($parseErrors) {
     throw ($parseErrors.Message -join "; ")
 }
 
+$scriptDirectory = Split-Path -Parent (Resolve-Path -LiteralPath $scriptPath).Path
+$environmentModulePath = Join-Path $scriptDirectory "CardBackup.Environment.psm1"
+$pathsModulePath = Join-Path $scriptDirectory "CardBackup.Paths.psm1"
+$modulePaths = @($environmentModulePath, $pathsModulePath)
+Import-Module -Name $modulePaths -ErrorAction Stop
+
 # Load functions without running a backup or touching the user's logs.
 $functions = $ast.FindAll({
     param($node)
@@ -54,13 +60,48 @@ $global:orionBackupDir = Join-Path $testRoot "orion"
 $global:orionIndex = $null
 $global:backupLog = @()
 $global:pendingSources = @()
-$global:cameraProfiles = @(@{ brand = "Sony"; ext = ".dat" })
-$global:jpgExts = @(".jpg", ".jpeg")
 $copyToPhotosInProgress = $true
 $rawFolders = @()
 
 try {
     New-Item -Path $inputDir -ItemType Directory | Out-Null
+    $platformCases = @(
+        @{
+            Platform = "MacOS"
+            OutputDir = "/Volumes/MediaFiles/Card Backup"
+            PhotosInProgressVolumePath = "/Volumes/Photos-InProgress/Photo Library/In Progress/Temp Card Backup"
+        },
+        @{
+            Platform = "Windows"
+            OutputDir = "S:\Card Backup"
+            PhotosInProgressVolumePath = "e:\Photos-InProgress\Photo Library\In Progress\"
+        },
+        @{
+            Platform = "Linux"
+            OutputDir = "/mnt/MediaFiles/Card Backup"
+            PhotosInProgressVolumePath = "/mnt/Photos-InProgress"
+        }
+    )
+    foreach ($case in $platformCases) {
+        $defaults = Get-CardBackupDefaultFolders -platform $case.Platform
+        assertTrue ($defaults.OutputDir -ceq $case.OutputDir) "$($case.Platform) must retain its Card Backup default."
+        assertTrue ($defaults.PhotosInProgressVolumePath -ceq $case.PhotosInProgressVolumePath) "$($case.Platform) must retain its Photos-InProgress default."
+    }
+
+    $resolvedFolders = Resolve-CardBackupFolders `
+        -outputDir "'$outputDir'" `
+        -photosInProgressVolumePath ('"' + $global:photosInProgressDir + [IO.Path]::DirectorySeparatorChar + '"') `
+        -orionBackupPath "'$global:orionBackupDir'"
+    assertTrue ($resolvedFolders.OutputDir -eq $outputDir) "Folder overrides must strip literal shell quotes."
+    assertTrue ($resolvedFolders.PhotosInProgressDir -eq (Join-Path $global:photosInProgressDir "Temp Card Backup")) "Mirror folders must append Temp Card Backup after trimming trailing separators."
+    assertTrue ($resolvedFolders.OrionBackupDir -eq $global:orionBackupDir) "Orion overrides must strip literal shell quotes."
+    $mirrorWithLeaf = Join-Path $global:photosInProgressDir "temp card backup"
+    $resolvedFolders = Resolve-CardBackupFolders -outputDir $outputDir -photosInProgressVolumePath ($mirrorWithLeaf + [IO.Path]::DirectorySeparatorChar)
+    assertTrue ($resolvedFolders.PhotosInProgressDir -ceq $mirrorWithLeaf) "An existing mirror leaf must not be appended again, regardless of case."
+    assertTrue ($resolvedFolders.OrionBackupDir -eq $outputDir) "Omitted Orion roots must use the primary backup folder."
+    $filesystemRoot = [IO.Path]::GetPathRoot($testRoot)
+    assertTrue ((Resolve-CardBackupPath $filesystemRoot) -eq $filesystemRoot) "Path normalization must preserve filesystem roots."
+
     $photo = newFixture "capture.jpg" ([datetime]"2026-10-26T00:37:26") ([datetime]"2026-10-25T19:37:26")
     $expectedRelativePath = "2026/2026-10-25/source/jpg/capture.jpg"
     $expectedPath = Join-Path $outputDir $expectedRelativePath
@@ -217,6 +258,11 @@ try {
     $isolatedScript = $ast.Extent.Text.Replace(
         '~/Backup-SDCard-Resume.log', (Join-Path $testRoot "entry-resume.csv")
     ).Replace('~/Backup-SDCard-Log.log', (Join-Path $testRoot "entry-backup.csv"))
+    $isolatedScriptDirectory = Join-Path $testRoot "scripts"
+    New-Item -Path $isolatedScriptDirectory -ItemType Directory | Out-Null
+    Copy-Item -LiteralPath $modulePaths -Destination $isolatedScriptDirectory
+    $isolatedScriptPath = Join-Path $isolatedScriptDirectory "Backup-SDCard.ps1"
+    Set-Content -LiteralPath $isolatedScriptPath -Value $isolatedScript
     $entrySource = Join-Path $testRoot "entry-source"
     $entryDestination = Join-Path $testRoot "entry-backup"
     New-Item -Path $entrySource -ItemType Directory | Out-Null
@@ -224,7 +270,7 @@ try {
     Set-Content -LiteralPath $entryDestination -Value "Destination is unavailable"
     $entryFailed = $false
     try {
-        & ([scriptblock]::Create($isolatedScript)) -inputDirs $entrySource -outputDir $entryDestination | Out-Null
+        & $isolatedScriptPath -inputDirs $entrySource -outputDir $entryDestination | Out-Null
     }
     catch {
         if ($_.Exception.Message -notlike "Backup incomplete.*") { throw }
@@ -234,7 +280,7 @@ try {
     assertTrue (@(Import-Csv -LiteralPath $global:resumeLogPath).Count -eq 1) "A failed entry-point run must retain its pending file."
     assertTrue ((Import-Csv -LiteralPath $global:backupLogPath).Success -eq "False") "The failure must already be in the persistent backup log."
     Remove-Item -LiteralPath $entryDestination
-    & ([scriptblock]::Create($isolatedScript)) -inputDirs $entrySource -outputDir $entryDestination | Out-Null
+    & $isolatedScriptPath -inputDirs $entrySource -outputDir $entryDestination | Out-Null
     assertTrue (-not (Test-Path -LiteralPath $global:resumeLogPath)) "Rerunning the full script must complete and clear the pending backup."
     $entryLog = @(Import-Csv -LiteralPath $global:backupLogPath)
     assertTrue ($entryLog.Count -eq 2 -and $entryLog[-1].Success -eq "True") "Resumption must append success without losing the original failure."
@@ -247,12 +293,12 @@ try {
     New-Item -Path $killSource -ItemType Directory | Out-Null
     Set-Content -LiteralPath (Join-Path $killSource "first.jpg") -Value "First file"
     Set-Content -LiteralPath (Join-Path $killSource "second.jpg") -Value "Unprocessed file"
-    $childScript = ($functions.Extent.Text -join [Environment]::NewLine) + @'
+    $childScript = "Import-Module -Name '$($pathsModulePath.Replace("'", "''"))' -ErrorAction Stop" +
+        [Environment]::NewLine + ($functions.Extent.Text -join [Environment]::NewLine) + @'
 
 $global:backupLog = @()
 $global:pendingSources = @()
 $global:separator = [IO.Path]::DirectorySeparatorChar
-$global:jpgExts = @(".jpg")
 $originalCopy = ${function:copyVerifiedFile}
 function copyVerifiedFile($file, $filePath, $sourceHash, $targetName) {
     [IO.File]::WriteAllText($killMarker, "Copy in progress")
@@ -308,10 +354,60 @@ backupSource -inputDir $killSource
 
     $emptySource = Join-Path $testRoot "empty-source"
     New-Item -Path $emptySource -ItemType Directory | Out-Null
-    & ([scriptblock]::Create($isolatedScript)) -inputDirs $emptySource -outputDir $entryDestination | Out-Null
+    & $isolatedScriptPath -inputDirs $emptySource -outputDir $entryDestination | Out-Null
     assertTrue (-not (Test-Path -LiteralPath $global:resumeLogPath)) "An empty source must complete without creating phantom pending entries."
     assertTrue ($global:backupLog.Count -eq 0) "An empty source must not produce a phantom failed attempt."
     Write-Host "Backup resumption regression tests passed."
+
+    $inputDir = Join-Path $testRoot "shared-source"
+    $sharedDestination = Join-Path $testRoot "shared-backup"
+    $sharedMirror = Join-Path $testRoot "shared-mirror"
+    $reviewScriptPath = Join-Path $scriptDirectory "Review-CardBackup.ps1"
+    $mediaCases = @(
+        @{ Name = "capture.JPEG"; Folder = "jpg" },
+        @{ Name = "capture.TIFF"; Folder = "tif" },
+        @{ Name = "capture.HEIC"; Folder = "heif" },
+        @{ Name = "capture.CR3"; Folder = "raw" },
+        @{ Name = "capture.MKV"; Folder = "video" },
+        @{ Name = "capture.WAV"; Folder = "audio" },
+        @{ Name = "notes.txt"; Folder = "unknown" },
+        @{ Name = "sony[1].DAT"; Brand = "Sony" },
+        @{ Name = "leica.LCS"; Brand = "Leica" }
+    )
+    foreach ($case in $mediaCases) {
+        $relativeSource = Join-Path "DCIM" $case.Name
+        $null = newFixture $relativeSource ([datetime]"2026-10-29") ([datetime]"2026-10-25")
+    }
+    & $isolatedScriptPath -inputDirs $inputDir -outputDir $sharedDestination `
+        -copyToPhotosInProgress -photosInProgressVolumePath "'$sharedMirror'" | Out-Null
+    foreach ($case in $mediaCases) {
+        if ($case.Brand) {
+            $parts = @("Profiles", $case.Brand, "2026", "2026-10-25", "DCIM", $case.Name)
+        } else {
+            $parent = if ($case.Folder -eq "unknown") { "other" } else { "DCIM" }
+            $parts = @("2026", "2026-10-25", $parent, $case.Folder, $case.Name)
+        }
+        $relativePath = [IO.Path]::Combine([string[]]$parts)
+        $destination = Join-Path $sharedDestination $relativePath
+        $mirror = Join-Path (Join-Path $sharedMirror "Temp Card Backup") $relativePath
+        assertTrue (Test-Path -LiteralPath $destination) "$($case.Name) must retain its expected type/profile layout."
+        assertTrue (Test-Path -LiteralPath $mirror) "$($case.Name) must use the same layout in the mirror."
+    }
+    $review = & $reviewScriptPath -inputFolder $inputDir -cardBackupFolder $sharedDestination `
+        -logPath (Join-Path $testRoot "shared-review.csv")
+    assertTrue ($review.Moved -eq $mediaCases.Count -and $review.Failed -eq 0 -and $review.ExpectedMissing -eq 0) "Review must recognize every media category produced by Backup-SDCard."
+
+    $inputDir = Join-Path $testRoot "shared-orion-source"
+    $customOrionRoot = Join-Path $testRoot "custom-orion"
+    $null = newFixture (Join-Path "DCIM" "custom-orion.jpg") ([datetime]"2026-10-29") ([datetime]"2026-10-25")
+    & $isolatedScriptPath -inputDirs $inputDir -outputDir $sharedDestination `
+        -backupForOrion -orionBackupPath "'$customOrionRoot'" | Out-Null
+    $orionRelativePath = [IO.Path]::Combine("2026", "2026-10-25", "Orion", "custom-orion.jpg")
+    assertTrue (Test-Path -LiteralPath (Join-Path $customOrionRoot $orionRelativePath)) "Custom Orion roots must retain their dated layout."
+    $review = & $reviewScriptPath -inputFolder $inputDir -cardBackupPath $sharedDestination `
+        -backupForOrion -orionBackupPath $customOrionRoot -logPath (Join-Path $testRoot "shared-orion-review.csv")
+    assertTrue ($review.Moved -eq 1 -and $review.Failed -eq 0) "Review must recognize Backup-SDCard's custom Orion layout."
+    Write-Host "Shared card backup module regression tests passed."
 }
 finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force
