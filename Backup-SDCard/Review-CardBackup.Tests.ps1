@@ -154,13 +154,13 @@ try {
     }
 
     $recycledPhoto = Join-PathParts -root $inputFolder -parts @(
-        "to-be-recycled", "DCIM", "capture.jpg"
+        "duplicates", "DCIM", "capture.jpg"
     )
     $recycledProfile = Join-PathParts -root $inputFolder -parts @(
-        "to-be-recycled", "Settings", "camera.dat"
+        "duplicates", "Settings", "camera.dat"
     )
     Assert-True (-not (Test-Path -LiteralPath $sourcePhoto)) "Verified input photo must be moved."
-    Assert-True (Test-Path -LiteralPath $recycledPhoto) "Verified photo must be preserved under to-be-recycled."
+    Assert-True (Test-Path -LiteralPath $recycledPhoto) "Verified photo must be preserved under duplicates."
     Assert-True (-not (Test-Path -LiteralPath $profile)) "Verified profile must be moved."
     Assert-True (Test-Path -LiteralPath $recycledProfile) "Profile relative path must be preserved while recycling."
     Assert-True (Test-Path -LiteralPath $missingPhoto) "Missing backup must remain in input."
@@ -188,7 +188,7 @@ try {
     Assert-True (-not (Test-Path -LiteralPath $wrongDatePhoto)) "Wrong-date Card Backup duplicate must be moved."
     Assert-True (
         Test-Path -LiteralPath (Join-PathParts -root $wrongDateFolder -parts @(
-            "to-be-recycled", "DCIM", "jpg", "old-date.jpg"
+            "duplicates", "DCIM", "jpg", "old-date.jpg"
         ))
     ) "Wrong-date duplicate must be recycled beneath its input folder."
     Assert-True (Test-Path -LiteralPath $correctOldDatePhoto) "Correct Card Backup file must remain."
@@ -221,7 +221,7 @@ try {
         -backupForOrion | Out-Null
     Assert-True (
         Test-Path -LiteralPath (Join-PathParts -root $orionInputRoot -parts @(
-            "to-be-recycled", "DCIM", "orion.jpg"
+            "duplicates", "DCIM", "orion.jpg"
         ))
     ) "Verified Orion duplicate must use the Orion layout and be recycled."
 
@@ -286,9 +286,11 @@ try {
 
     $exclusionRoot = Join-Path $testRoot "exclusion-input"
     $excludedSources = @(
-        (Join-PathParts -root $exclusionRoot -parts @("to-be-recycled", "DCIM", "root-recycled.jpg")),
-        (Join-PathParts -root $exclusionRoot -parts @("2026", "2026-12-07", "to-be-recycled", "DCIM", "nested-recycled.jpg")),
-        (Join-PathParts -root $exclusionRoot -parts @("older", "TO-BE-RECYCLED", "DCIM", "case-recycled.jpg"))
+        (Join-PathParts -root $exclusionRoot -parts @("duplicates", "DCIM", "root-duplicate.jpg")),
+        (Join-PathParts -root $exclusionRoot -parts @("2026", "2026-12-07", "duplicates", "DCIM", "nested-duplicate.jpg")),
+        (Join-PathParts -root $exclusionRoot -parts @("older", "DUPLICATES", "DCIM", "case-duplicate.jpg")),
+        (Join-PathParts -root $exclusionRoot -parts @("to-be-recycled", "DCIM", "legacy-recycled.jpg")),
+        (Join-PathParts -root $exclusionRoot -parts @("archive", "TO-BE-RECYCLED", "DCIM", "legacy-nested.jpg"))
     )
     foreach ($source in $excludedSources) {
         New-File -path $source -content "Previously recycled duplicate" -modified ([datetime]"2026-10-25")
@@ -298,7 +300,7 @@ try {
         Copy-File -source $source -destination $destination
     }
     $activeSource = Join-PathParts -root $exclusionRoot -parts @(
-        "to-be-recycled-keep", "DCIM", "active.jpg"
+        "duplicates-keep", "DCIM", "active.jpg"
     )
     $activeDestination = Join-PathParts -root $cardBackupFolder -parts @(
         "2026", "2026-10-25", "DCIM", "jpg", "active.jpg"
@@ -314,7 +316,7 @@ try {
             WhatIf = $dryRun
         }
         Assert-ReviewProgress -review $exclusionReview
-        Assert-True ($exclusionReview.Result.Reviewed -eq 1) "Recycled files at any depth must be excluded from review and progress totals."
+        Assert-True ($exclusionReview.Result.Reviewed -eq 1) "New and legacy duplicate folders must be excluded from review and progress totals."
         Assert-True (
             $exclusionReview.Progress.CurrentOperation -contains $activeSource
         ) "Similarly named folders must still be reviewed."
@@ -329,16 +331,20 @@ try {
         @(Import-Csv -LiteralPath $exclusionLog | Where-Object { $_.Source -in $excludedSources }).Count -eq 0
     ) "Excluded recycled files must not have review audit records."
 
-    $recycledRoot = Join-Path $exclusionRoot "to-be-recycled"
-    foreach ($excludedInput in @($recycledRoot, (Join-Path $recycledRoot "DCIM"))) {
+    $duplicatesRoot = Join-Path $exclusionRoot "duplicates"
+    $legacyRoot = Join-Path $exclusionRoot "to-be-recycled"
+    foreach ($excludedInput in @(
+        $duplicatesRoot, (Join-Path $duplicatesRoot "DCIM"),
+        $legacyRoot, (Join-Path $legacyRoot "DCIM")
+    )) {
         $excludedReview = Invoke-ReviewWithProgress -parameters @{
             inputFolder = $excludedInput
             cardBackupFolder = $cardBackupFolder
-            logPath = (Join-Path $testRoot "direct-recycled-review.csv")
+            logPath = (Join-Path $testRoot "direct-duplicate-review.csv")
             WhatIf = $true
         }
         Assert-ReviewProgress -review $excludedReview
-        Assert-True ($excludedReview.Result.Reviewed -eq 0) "Direct inputs inside recycled folders must not review any files."
+        Assert-True ($excludedReview.Result.Reviewed -eq 0) "Direct inputs inside new or legacy duplicate folders must not review any files."
     }
 
     $defaultInputRoot = Join-Path $testRoot "default-input"

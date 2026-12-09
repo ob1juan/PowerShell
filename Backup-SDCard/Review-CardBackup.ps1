@@ -7,13 +7,14 @@
     including the LastWriteTime date, extension-based type folder, camera
     profile brand, and optional Orion layout. When an identical file already
     exists at the expected destination, the input file is moved under
-    <inputFolder>\to-be-recycled while preserving its relative path.
+    <inputFolder>\duplicates while preserving its relative path.
 
     Missing destinations and checksum conflicts are only reported. The script
     never copies over a Card Backup file or deletes input.
 
-    Folders named to-be-recycled are excluded at every depth without scanning
-    their contents. An input folder inside a recycled folder is also skipped.
+    Folders named duplicates or to-be-recycled (the legacy name) are excluded
+    at every depth without scanning their contents. Input folders inside either
+    excluded folder are also skipped.
 
     Displays scanning status, the current file, per-file results, and overall
     review progress with estimated time remaining, including when using -WhatIf.
@@ -113,9 +114,12 @@ function Split-RelativePath([string]$path) {
 }
 
 function Get-ReviewFile([string]$inputRoot) {
-    if ((Split-RelativePath -path $inputRoot) -contains "to-be-recycled") {
-        Write-Host "Skipping excluded recycle input '$inputRoot'."
-        return
+    $excludedFolders = @("duplicates", "to-be-recycled")
+    foreach ($part in (Split-RelativePath -path $inputRoot)) {
+        if ($part -in $excludedFolders) {
+            Write-Host "Skipping excluded duplicate input '$inputRoot'."
+            return
+        }
     }
 
     $directories = [Collections.Generic.Stack[string]]::new()
@@ -124,8 +128,8 @@ function Get-ReviewFile([string]$inputRoot) {
         $directory = $directories.Pop()
         foreach ($item in (Get-ChildItem -LiteralPath $directory -ErrorAction Stop)) {
             if ($item.PSIsContainer) {
-                if ($item.Name -eq "to-be-recycled") {
-                    Write-Host "Skipping recycle folder '$($item.FullName)'."
+                if ($item.Name -in $excludedFolders) {
+                    Write-Host "Skipping duplicate folder '$($item.FullName)'."
                     continue
                 }
                 if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -268,7 +272,7 @@ function Write-AuditRecord(
 
 $resolvedInputFolder = Resolve-ExistingDirectory -path $inputFolder -parameterName "inputFolder"
 $resolvedCardBackupFolder = Resolve-ExistingDirectory -path $cardBackupFolder -parameterName "cardBackupFolder"
-$resolvedRecycleFolder = Join-Path $resolvedInputFolder "to-be-recycled"
+$resolvedRecycleFolder = Join-Path $resolvedInputFolder "duplicates"
 $resolvedOrionFolder = Resolve-CardBackupPath -path $folders.OrionBackupDir
 $resolvedLogPath = if ($logPath) {
     Resolve-CardBackupPath -path $logPath
@@ -421,7 +425,7 @@ try {
                 -auditPath $resolvedLogPath `
                 -action "MovedToRecycle" `
                 -success $true `
-                -message "Verified duplicate moved to the recycle folder." `
+                -message "Verified duplicate moved to the duplicates folder." `
                 -source $file.FullName `
                 -expectedDestination $expectedDestination `
                 -recycleDestination $recycleDestination `
