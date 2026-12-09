@@ -1,16 +1,18 @@
 <#
 .SYNOPSIS
-    Reviews input files against their expected Card Backup location.
+    Moves input files to their expected Card Backup location and separates duplicates.
 
 .DESCRIPTION
     Files are assigned the same dated destination used by Backup-SDCard.ps1,
     including the LastWriteTime date, extension-based type folder, camera
-    profile brand, and optional Orion layout. When an identical file already
-    exists at the expected destination, the input file is moved under
+    profile brand, and optional Orion layout. Files with missing destinations
+    are moved into their expected location. When an identical file already
+    exists there, the input file is moved under
     <inputFolder>\duplicates while preserving its relative path.
 
-    Missing destinations and checksum conflicts are only reported. The script
-    never copies over a Card Backup file or deletes input.
+    Files already in the correct location are left unchanged. Checksum
+    conflicts are reported and left unchanged; existing files are never
+    overwritten.
 
     Folders named duplicates or to-be-recycled (the legacy name) are excluded
     at every depth without scanning their contents. Input folders inside either
@@ -232,6 +234,16 @@ function Get-RecyclePath(
     return $candidate
 }
 
+function Move-ReviewFile([IO.FileInfo]$file, [string]$destination) {
+    $parent = [IO.Path]::GetDirectoryName($destination)
+    if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+        New-Item -Path $parent -ItemType Directory -ErrorAction Stop | Out-Null
+    }
+
+    # Never replace a file that appears after the initial destination check.
+    [IO.File]::Move($file.FullName, $destination, $false)
+}
+
 function Write-AuditRecord(
     [string]$auditPath,
     [string]$action,
@@ -298,6 +310,8 @@ $counts = @{
     ChecksumMismatch = 0
     Failed = 0
     WouldMoveToRecycle = 0
+    Relocated = 0
+    WouldRelocate = 0
 }
 
 try {
@@ -349,7 +363,48 @@ try {
                     -auditPath $resolvedLogPath `
                     -action "ExpectedMissing" `
                     -success $false `
-                    -message "Expected Card Backup file does not exist; input was left unchanged." `
+                    -message "Expected Card Backup file does not exist; input requires relocation." `
+                    -source $file.FullName `
+                    -expectedDestination $expectedDestination
+
+                if (-not $PSCmdlet.ShouldProcess(
+                    $file.FullName,
+                    "Move to expected Card Backup location '$expectedDestination'"
+                )) {
+                    $counts.WouldRelocate++
+                    Write-Host "WouldRelocate: Input would be moved to '$expectedDestination'."
+                    continue
+                }
+
+                Write-AuditRecord `
+                    -auditPath $resolvedLogPath `
+                    -action "RelocatePending" `
+                    -success $true `
+                    -message "Moving input to its expected Card Backup location." `
+                    -source $file.FullName `
+                    -expectedDestination $expectedDestination
+
+                try {
+                    Move-ReviewFile -file $file -destination $expectedDestination
+                }
+                catch {
+                    $counts.Failed++
+                    Write-AuditRecord `
+                        -auditPath $resolvedLogPath `
+                        -action "RelocateFailed" `
+                        -success $false `
+                        -message $_.Exception.Message `
+                        -source $file.FullName `
+                        -expectedDestination $expectedDestination
+                    continue
+                }
+
+                $counts.Relocated++
+                Write-AuditRecord `
+                    -auditPath $resolvedLogPath `
+                    -action "Relocated" `
+                    -success $true `
+                    -message "Input moved to its expected Card Backup location." `
                     -source $file.FullName `
                     -expectedDestination $expectedDestination
                 continue
@@ -399,11 +454,7 @@ try {
                 -destinationHash $destinationHash
 
             try {
-                $recycleParent = [IO.Path]::GetDirectoryName($recycleDestination)
-                if (-not (Test-Path -LiteralPath $recycleParent -PathType Container)) {
-                    New-Item -Path $recycleParent -ItemType Directory -ErrorAction Stop | Out-Null
-                }
-                Move-Item -LiteralPath $file.FullName -Destination $recycleDestination -ErrorAction Stop
+                Move-ReviewFile -file $file -destination $recycleDestination
             }
             catch {
                 $counts.Failed++
@@ -460,12 +511,14 @@ finally {
 
 $summaryMessage = (
     "Reviewed $($files.Count) file(s): " +
-    "$($counts.MovedToRecycle) moved, " +
+    "$($counts.Relocated) relocated, " +
+    "$($counts.MovedToRecycle) duplicates moved, " +
     "$($counts.AlreadyCorrect) already correct, " +
-    "$($counts.ExpectedMissing) missing, " +
+    "$($counts.ExpectedMissing) destinations initially missing, " +
     "$($counts.ChecksumMismatch) mismatched, " +
     "$($counts.Failed) failed, " +
-    "$($counts.WouldMoveToRecycle) would move."
+    "$($counts.WouldRelocate) would relocate, " +
+    "$($counts.WouldMoveToRecycle) duplicates would move."
 )
 Write-AuditRecord `
     -auditPath $resolvedLogPath `
@@ -485,4 +538,6 @@ Write-AuditRecord `
     ChecksumMismatch = $counts.ChecksumMismatch
     Failed = $counts.Failed
     WouldMove = $counts.WouldMoveToRecycle
+    Relocated = $counts.Relocated
+    WouldRelocate = $counts.WouldRelocate
 }
